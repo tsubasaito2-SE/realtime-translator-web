@@ -762,7 +762,19 @@ function init() {
     event.returnValue = "";
   });
   if ("serviceWorker" in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    // 新しい版が公開されたら、録音中でなければ 1 回だけ読み直して新しい画面にする
+    // （以前の版はキャッシュ優先で、古い画面を出し続けていた）
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloaded || state.recording) return;
+      reloaded = true;
+      location.reload();
+    });
+    navigator.serviceWorker
+      .register("./sw.js", { updateViaCache: "none" })
+      .then((reg) => reg.update())
+      .catch(() => {});
   }
 }
 
