@@ -76,6 +76,13 @@ def handle_openai_route(route, stats: dict) -> None:
         return
     body = route.request.post_data or ""
     stats["openai_total"] = stats.get("openai_total", 0) + 1
+    try:
+        request_json = json.loads(body)
+        stats.setdefault("reasoning", []).append(
+            (request_json.get("model"), request_json.get("reasoning", {}).get("effort"))
+        )
+    except json.JSONDecodeError:
+        request_json = {}
     # 会話コンテキストではなく今回の入力にあるテスト語だけを判定する。
     try:
         current_input = json.loads(body).get("input", "").split("## 今回の発話")[-1]
@@ -84,6 +91,7 @@ def handle_openai_route(route, stats: dict) -> None:
     triggers = {
         "quota": current_input.rfind("quota-trigger"),
         "hard_limit": current_input.rfind("hard-limit-trigger"),
+        "credit": current_input.rfind("credit-trigger"),
         "rate": current_input.rfind("rate-trigger"),
         "model": current_input.rfind("model-trigger"),
     }
@@ -111,6 +119,18 @@ def handle_openai_route(route, stats: dict) -> None:
             ),
         )
         return
+    if scenario == "credit":
+        stats["credit_requests"] = stats.get("credit_requests", 0) + 1
+        route.fulfill(
+            status=429,
+            headers=cors,
+            content_type="application/json",
+            body=(
+                '{"error":{"message":"Your organization has no prepaid credits remaining",'
+                '"code":"credit_balance_exhausted","type":"invalid_request_error"}}'
+            ),
+        )
+        return
     if scenario == "rate":
         stats["rate_requests"] = stats.get("rate_requests", 0) + 1
         if stats["rate_requests"] <= 2:
@@ -131,7 +151,6 @@ def handle_openai_route(route, stats: dict) -> None:
         )
         return
     try:
-        request_json = json.loads(body)
         is_batch = request_json.get("text", {}).get("format", {}).get("name") == "translation_batch"
     except json.JSONDecodeError:
         is_batch = False
@@ -861,6 +880,71 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     page.locator("mark.low").first.wait_for()
     results.check("低信頼語をマークする", page.locator("mark.low").count() >= 1)
 
+    page.wait_for_function("window.__alt.state.segments.every(s => s.status !== 'translating')")
+    results.check(
+        "gpt-6-lunaはreasoning effort none",
+        ("gpt-6-luna", "none") in stats.get("reasoning", []),
+        str(stats.get("reasoning")),
+    )
+    page.evaluate("window.__alt.state.settings.model = 'gpt-6.2-sol'")
+    page.evaluate("window.__alt.injectForTest('sol-reasoning-test','en')")
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'sol-reasoning-test' && s.status === 'ok')"
+    )
+    results.check(
+        "gpt-6.2-solはreasoning effort low",
+        ("gpt-6.2-sol", "low") in stats.get("reasoning", []),
+        str(stats.get("reasoning")),
+    )
+    page.evaluate("window.__alt.state.settings.model = 'gpt-6-luna'")
+
+    # multiではja/en以外のwordと、言語ラベルが誤っていても対象外文字体系を除外する。
+    page.evaluate(
+        """
+        window.__alt.state.deepgram.language = 'auto';
+        window.__alt.state.deepgram.message(JSON.stringify({
+          type: 'Results', is_final: true, speech_final: true, start: 5, duration: 1,
+          channel: { alternatives: [{
+            transcript: 'こんにちは مرحبا 안녕',
+            words: [
+              {word:'こんにちは', start:5, end:5.3, language:'ja'},
+              {word:'مرحبا', start:5.3, end:5.6, language:'ar'},
+              {word:'안녕', start:5.6, end:6, language:'en'}
+            ]
+          }] }
+        }));
+        """
+    )
+    page.wait_for_function("window.__alt.state.segments.some(s => s.raw === 'こんにちは')")
+    filtered_count = page.evaluate("window.__alt.state.segments.length")
+    page.evaluate(
+        """
+        window.__alt.state.deepgram.message(JSON.stringify({
+          type: 'Results', is_final: true, speech_final: true, start: 6, duration: 1,
+          channel: { alternatives: [{
+            transcript: 'مرحبا 안녕',
+            words: [
+              {word:'مرحبا', start:6, end:6.5, language:'ar'},
+              {word:'안녕', start:6.5, end:7, language:'ko'}
+            ]
+          }] }
+        }));
+        window.__alt.state.deepgram.language = 'en';
+        """
+    )
+    results.check(
+        "自動モードでアラビア語とハングルを除外",
+        page.evaluate("window.__alt.state.segments.length") == filtered_count,
+    )
+    page.locator("#btnSettings").click()
+    language_log = page.locator("#diagnosticLog").inner_text()
+    results.check(
+        "対象外言語の除外を診断ログへ記録",
+        "対象外言語 ar を除外" in language_log and "対象外言語 ko を除外" in language_log,
+        language_log[-500:],
+    )
+    page.evaluate("document.querySelector('#dlgSettings').close()")
+
     if browser_name == "Chromium":
         page.wait_for_function("window.__alt.state.metrics.reconnects >= 2", timeout=12000)
         results.check("切断後に再接続する", stats["connections"] >= 2, str(stats))
@@ -874,6 +958,7 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     results.check("OpenAI 429で区間を失敗表示", "翻訳できませんでした" in page.locator("#rows").inner_text())
     results.check("OpenAI残高不足を区別", "残高不足" in page.locator("#banner").inner_text())
     results.check("OpenAI残高不足は再試行しない", stats.get("quota_requests") == 1, str(stats))
+    page.evaluate("window.__alt.resetQuotaForTest()")
 
     page.evaluate("window.__alt.injectForTest('hard-limit-trigger','en')")
     page.wait_for_function(
@@ -890,6 +975,31 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
         stats.get("hard_limit_requests") == 1,
         str(stats),
     )
+    page.evaluate("window.__alt.resetQuotaForTest()")
+
+    page.evaluate("window.__alt.injectForTest('credit-trigger','en')")
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'credit-trigger' && s.status === 'error')"
+    )
+    page.evaluate("window.__alt.injectForTest('credit-trigger-second','en')")
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'credit-trigger-second' && s.status === 'error')"
+    )
+    credit_message = page.locator("#banner").inner_text()
+    results.check(
+        "credit_balance_exhaustedは再試行せず後続APIも停止",
+        stats.get("credit_requests") == 1,
+        str(stats),
+    )
+    results.check(
+        "credit_balance_exhaustedの案内を表示",
+        credit_message == (
+            "OpenAI のクレジット残高が0です（credit_balance_exhausted）。"
+            "platform.openai.com → Settings → Billing でクレジットを追加してください"
+        ),
+        credit_message,
+    )
+    page.evaluate("window.__alt.resetQuotaForTest()")
 
     page.evaluate("window.__alt.injectForTest('rate-trigger','en')")
     page.wait_for_function(

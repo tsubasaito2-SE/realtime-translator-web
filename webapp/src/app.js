@@ -377,6 +377,7 @@ async function start() {
     showBanner("Deepgram APIキーを設定してください", "#optDeepgram");
     return;
   }
+  translationQueue.resetQuotaBlock();
   state.recording = true;
   Object.assign(state.metrics, {
     deepgramMessages: 0,
@@ -491,6 +492,7 @@ async function saveApiKey(kind) {
       await checkDeepgram(key);
     }
     localStorage.setItem(`rt.${kind}`, key);
+    if (openai) translationQueue.resetQuotaBlock();
     input.value = masked(key);
     input.dataset.masked = "true";
     message.textContent = `保存しました（末尾 ${key.slice(-4)}）`;
@@ -960,6 +962,7 @@ window.__alt = {
   },
   injectForTest: (text, lang = "en", words = []) =>
     addSegment({ text, lang, start: 0, words }),
+  resetQuotaForTest: () => translationQueue.resetQuotaBlock(),
   audibleWithoutTextForTest: () => {
     state.metrics.audibleSince = performance.now() - 10001;
     monitorAudio({ rms: 0.05, peak: 0.1, maxGain: false });

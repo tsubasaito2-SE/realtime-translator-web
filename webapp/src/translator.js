@@ -127,9 +127,14 @@ export class TranslationQueue {
     this.queue = [];
     this.running = false;
     this.scheduled = false;
+    this.quotaError = null;
   }
 
   enqueue(segment) {
+    if (this.quotaError) {
+      this.finishBlocked([segment]);
+      return;
+    }
     this.queue.push(segment);
     if (this.running || this.scheduled) return;
     this.scheduled = true;
@@ -137,6 +142,24 @@ export class TranslationQueue {
       this.scheduled = false;
       this.run();
     });
+  }
+
+  resetQuotaBlock() {
+    this.quotaError = null;
+  }
+
+  finishBlocked(segments) {
+    const options = this.getOptions();
+    const details = errorDetails(this.quotaError);
+    for (const segment of segments) {
+      options.onDone(segment, {
+        corrected: segment.raw,
+        translation: `翻訳停止中（${details.code || "quota"}）`,
+        lang: segment.lang,
+        confidence: 0,
+        status: "error",
+      });
+    }
   }
 
   async run() {
@@ -159,6 +182,10 @@ export class TranslationQueue {
 
   async translate(segment) {
     const options = this.getOptions();
+    if (this.quotaError) {
+      this.finishBlocked([segment]);
+      return;
+    }
     if (!options.key) {
       options.onDone(segment, {
         corrected: segment.raw,
@@ -174,7 +201,7 @@ export class TranslationQueue {
       apiKey: options.key,
       dangerouslyAllowBrowser: true,
       maxRetries: 0,
-      timeout: 15000,
+      timeout: 30000,
       logLevel: "off",
     });
     const startedAt = performance.now();
@@ -189,6 +216,7 @@ export class TranslationQueue {
         });
         const response = await client.responses.create({
           model: options.model,
+          reasoning: { effort: reasoningEffort(options.model) },
           store: false,
           instructions: SYSTEM_PROMPT,
           input: buildUserMessage(
@@ -222,6 +250,7 @@ export class TranslationQueue {
         options.onApiError?.(errorDetails(error));
         const kind = errorKind(error);
         if (kind === "quota" || kind === "model" || attempt === 3) {
+          if (kind === "quota") this.quotaError = error;
           break;
         }
         if (kind === "rate") {
@@ -257,6 +286,10 @@ export class TranslationQueue {
 
   async translateBatch(segments) {
     const options = this.getOptions();
+    if (this.quotaError) {
+      this.finishBlocked(segments);
+      return;
+    }
     if (!options.key) {
       for (const segment of segments) await this.translate(segment);
       return;
@@ -265,7 +298,7 @@ export class TranslationQueue {
       apiKey: options.key,
       dangerouslyAllowBrowser: true,
       maxRetries: 0,
-      timeout: 15000,
+      timeout: 30000,
       logLevel: "off",
     });
     const startedAt = performance.now();
@@ -279,6 +312,7 @@ export class TranslationQueue {
       });
       const response = await client.responses.create({
         model: options.model,
+        reasoning: { effort: reasoningEffort(options.model) },
         store: false,
         instructions: SYSTEM_PROMPT,
         input: buildBatchMessage(
@@ -315,6 +349,7 @@ export class TranslationQueue {
       });
     } catch (error) {
       options.onApiError?.(errorDetails(error));
+      if (errorKind(error) === "quota") this.quotaError = error;
       const message = friendlyError(error, options.model);
       options.onError?.(message);
       const details = errorDetails(error);
@@ -339,7 +374,11 @@ function errorKind(error) {
   const details = errorDetails(error);
   if (
     details.status === 429
-    && ["insufficient_quota", "billing_hard_limit_reached"].includes(details.code)
+    && [
+      "insufficient_quota",
+      "billing_hard_limit_reached",
+      "credit_balance_exhausted",
+    ].includes(details.code)
   ) {
     return "quota";
   }
@@ -377,6 +416,9 @@ function friendlyError(error, model) {
   if (!navigator.onLine) return "オフラインのため翻訳できません";
   if (error?.status === 401) return "OpenAI APIキーが正しくありません";
   if (errorKind(error) === "quota") {
+    if (errorDetails(error).code === "credit_balance_exhausted") {
+      return "OpenAI のクレジット残高が0です（credit_balance_exhausted）。platform.openai.com → Settings → Billing でクレジットを追加してください";
+    }
     return "残高不足: platform.openai.com の Billing でクレジット追加してください";
   }
   if (errorKind(error) === "rate") {
@@ -389,4 +431,8 @@ function friendlyError(error, model) {
   const details = errorDetails(error);
   const actual = [details.code, details.type, details.message].filter(Boolean).join(" / ");
   return actual ? `OpenAIエラー: ${actual}` : "OpenAIとの通信に失敗しました";
+}
+
+function reasoningEffort(model) {
+  return model === "gpt-6.2-sol" ? "low" : "none";
 }

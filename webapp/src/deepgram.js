@@ -4,6 +4,18 @@ const RATE = 16000;
 const RETRY_DELAYS = [1000, 2000, 4000, 8000];
 const FATAL_CLOSE_CODES = new Set([1002, 1003, 1007, 1008]);
 const MAX_BUFFER_SAMPLES = RATE * 120;
+const EXCLUDED_SCRIPTS = [
+  [/[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]/u, "ar"],
+  [/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/u, "ko"],
+  [/[\u0400-\u052f]/u, "ru"],
+  [/[\u0e00-\u0e7f]/u, "th"],
+  [/[\u0590-\u05ff]/u, "he"],
+  [/[\u0900-\u097f]/u, "hi"],
+];
+
+function excludedScript(text = "") {
+  return EXCLUDED_SCRIPTS.find(([pattern]) => pattern.test(text))?.[1] || "";
+}
 
 export function deepgramUrl(language, keyterms = []) {
   const deepgramLanguage = language === "auto" ? "multi" : language;
@@ -226,20 +238,40 @@ export class DeepgramStream {
 
   handleResults(message) {
     const alternative = message.channel?.alternatives?.[0] || {};
+    const transcript = alternative.transcript?.trim() || "";
+    const transcriptScript = this.language === "auto"
+      ? excludedScript(transcript)
+      : "";
     let words = this.words(alternative);
     // transcriptが返ってもwordsが省略される応答を捨てない。
-    if (!words.length && alternative.transcript?.trim()) {
+    if (!words.length && transcript) {
+      const reportedLanguage = alternative.languages?.[0] || "";
+      if (transcriptScript) {
+        this.onLog?.(`対象外言語 ${transcriptScript} を除外`, {
+          source: "transcript-script",
+          characters: transcript.length,
+        });
+      } else if (
+        this.language === "auto"
+        && reportedLanguage
+        && !/^(ja|en)(?:-|$)/i.test(reportedLanguage)
+      ) {
+        this.onLog?.(`対象外言語 ${reportedLanguage} を除外`, {
+          source: "transcript-language",
+        });
+      } else {
       const start = Number(message.start) || 0;
       words = [{
-        text: alternative.transcript.trim(),
+        text: transcript,
         start: start + this.connectionStart / RATE,
         end: start + (Number(message.duration) || 0) + this.connectionStart / RATE,
         confidence: Number(alternative.confidence) || 1,
         lang: this.normalizeLanguage(
           alternative.languages?.[0],
-          alternative.transcript,
+          transcript,
         ),
       }];
+      }
     }
     if (!message.is_final) {
       const live = join([...this.segmenter.pending, ...words]);
@@ -268,16 +300,28 @@ export class DeepgramStream {
   }
 
   words(alternative) {
-    return (alternative.words || []).map((word) => ({
-      text: word.punctuated_word || word.word || "",
-      start: Number(word.start) + this.connectionStart / RATE || 0,
-      end: Number(word.end) + this.connectionStart / RATE || 0,
-      confidence: Number(word.confidence) || 1,
-      lang: this.normalizeLanguage(
-        word.language || alternative.languages?.[0],
-        word.word,
-      ),
-    }));
+    return (alternative.words || []).flatMap((word) => {
+      const text = word.punctuated_word || word.word || "";
+      const reportedLanguage = word.language || alternative.languages?.[0] || "";
+      const script = excludedScript(text);
+      const unsupportedLanguage = reportedLanguage
+        && !/^(ja|en)(?:-|$)/i.test(reportedLanguage);
+      if (this.language === "auto" && (unsupportedLanguage || script)) {
+        const excluded = unsupportedLanguage ? reportedLanguage : script;
+        this.onLog?.(`対象外言語 ${excluded} を除外`, {
+          source: unsupportedLanguage ? "word-language" : "word-script",
+          characters: text.length,
+        });
+        return [];
+      }
+      return [{
+        text,
+        start: Number(word.start) + this.connectionStart / RATE || 0,
+        end: Number(word.end) + this.connectionStart / RATE || 0,
+        confidence: Number(word.confidence) || 1,
+        lang: this.normalizeLanguage(reportedLanguage, word.word),
+      }];
+    });
   }
 
   normalizeLanguage(language, text) {
