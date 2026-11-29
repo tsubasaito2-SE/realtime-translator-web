@@ -147,8 +147,8 @@
           <legend>翻訳</legend>
           <label class="field"
             >モデル<select id="optModel">
-              <option value="gpt-6-luna">高速・低コスト（GPT-6 Luna）</option>
-              <option value="gpt-6.2-sol">高品質（GPT-6.2 Sol）</option>
+                <option value="gpt-6-luna">高速・低コスト（GPT-6 Luna）</option>
+                <option value="gpt-6.2-sol">高品質（GPT-6.2 Sol）</option>
             </select></label
           >
         </fieldset>
@@ -223,6 +223,12 @@
         <fieldset>
           <legend>状態</legend>
           <p id="diag" class="hint mono">—</p>
+        </fieldset>
+        <fieldset>
+          <legend>診断ログ</legend>
+          <p class="hint">直近50件です。APIキーは記録しません。</p>
+          <pre id="diagnosticLog" class="diagnostic-log">記録はまだありません。</pre>
+          <button type="button" id="copyDiagnosticLog">診断ログをコピー</button>
         </fieldset>
       </form>
     </dialog>

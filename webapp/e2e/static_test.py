@@ -75,10 +75,17 @@ def handle_openai_route(route, stats: dict) -> None:
         route.fulfill(status=200, headers=cors, content_type="application/json", body='{"object":"list","data":[]}')
         return
     body = route.request.post_data or ""
+    stats["openai_total"] = stats.get("openai_total", 0) + 1
+    # 会話コンテキストではなく今回の入力にあるテスト語だけを判定する。
+    try:
+        current_input = json.loads(body).get("input", "").split("## 今回の発話")[-1]
+    except json.JSONDecodeError:
+        current_input = body
     triggers = {
-        "quota": body.rfind("quota-trigger"),
-        "rate": body.rfind("rate-trigger"),
-        "model": body.rfind("model-trigger"),
+        "quota": current_input.rfind("quota-trigger"),
+        "hard_limit": current_input.rfind("hard-limit-trigger"),
+        "rate": current_input.rfind("rate-trigger"),
+        "model": current_input.rfind("model-trigger"),
     }
     scenario = max(triggers, key=triggers.get)
     if triggers[scenario] < 0:
@@ -90,6 +97,18 @@ def handle_openai_route(route, stats: dict) -> None:
             headers=cors,
             content_type="application/json",
             body='{"error":{"message":"quota","code":"insufficient_quota","type":"insufficient_quota"}}',
+        )
+        return
+    if scenario == "hard_limit":
+        stats["hard_limit_requests"] = stats.get("hard_limit_requests", 0) + 1
+        route.fulfill(
+            status=429,
+            headers=cors,
+            content_type="application/json",
+            body=(
+                '{"error":{"message":"billing hard limit reached",'
+                '"code":"billing_hard_limit_reached","type":"invalid_request_error"}}'
+            ),
         )
         return
     if scenario == "rate":
@@ -111,6 +130,34 @@ def handle_openai_route(route, stats: dict) -> None:
             body='{"error":{"message":"missing","code":"model_not_found","type":"invalid_request_error"}}',
         )
         return
+    try:
+        request_json = json.loads(body)
+        is_batch = request_json.get("text", {}).get("format", {}).get("name") == "translation_batch"
+    except json.JSONDecodeError:
+        is_batch = False
+    if is_batch:
+        stats["batch_requests"] = stats.get("batch_requests", 0) + 1
+    translated = (
+        {
+            "items": [
+                {
+                    "id": index,
+                    "lang": "en",
+                    "corrected": f"Corrected batch {index}.",
+                    "translation": f"一括翻訳 {index}。",
+                    "confidence": 0.93,
+                }
+                for index in range(3)
+            ]
+        }
+        if is_batch
+        else {
+            "lang": "en",
+            "corrected": "Corrected hello.",
+            "translation": "修正後のこんにちは。",
+            "confidence": 0.93,
+        }
+    )
     response = {
         "id": "resp_test",
         "object": "response",
@@ -124,15 +171,7 @@ def handle_openai_route(route, stats: dict) -> None:
                 "content": [
                     {
                         "type": "output_text",
-                        "text": json.dumps(
-                            {
-                                "lang": "en",
-                                "corrected": "Corrected hello.",
-                                "translation": "修正後のこんにちは。",
-                                "confidence": 0.93,
-                            },
-                            ensure_ascii=False,
-                        ),
+                        "text": json.dumps(translated, ensure_ascii=False),
                         "annotations": [],
                     }
                 ],
@@ -169,11 +208,15 @@ def deepgram_handler_factory(stats: dict):
                     )
                     return
                 if audio_connection == 2:
+                    send_initial_results(socket)
                     send_reconnect_result(socket)
                 else:
-                    send_initial_results(socket)
                     if audio_connection == 1:
+                        # interim のみ受信した状態で切断し、未確定PCMの再送を検証する。
+                        send_interim_result(socket)
                         socket.close(code=1011, reason="mock disconnect")
+                    else:
+                        send_initial_results(socket)
             if isinstance(message, str) and "CloseStream" in message:
                 if not stats.get("empty_mode"):
                     send_stop_flush(socket)
@@ -184,7 +227,7 @@ def deepgram_handler_factory(stats: dict):
     return handler
 
 
-def send_initial_results(socket) -> None:
+def send_interim_result(socket) -> None:
     socket.send(
         json.dumps(
             {
@@ -198,6 +241,10 @@ def send_initial_results(socket) -> None:
             }
         )
     )
+
+
+def send_initial_results(socket) -> None:
+    send_interim_result(socket)
     socket.send(
         json.dumps(
             {
@@ -265,8 +312,8 @@ def send_stop_flush(socket) -> None:
             {
                 "type": "Results",
                 "is_final": True,
-                "speech_final": False,
-                "start": 2,
+                "speech_final": True,
+                "start": 4,
                 "duration": 0.5,
                 "channel": {
                     "alternatives": [
@@ -275,8 +322,8 @@ def send_stop_flush(socket) -> None:
                             "words": [
                                 {
                                     "word": "Last words",
-                                    "start": 2,
-                                    "end": 2.5,
+                                    "start": 4,
+                                    "end": 4.5,
                                     "confidence": 0.99,
                                     "language": "en",
                                 }
@@ -287,7 +334,7 @@ def send_stop_flush(socket) -> None:
             }
         )
     )
-    socket.send('{"type":"UtteranceEnd","last_word_end":2.5}')
+    socket.send('{"type":"UtteranceEnd","last_word_end":4.5}')
 
 
 def install_rejected_deepgram_mock(page: Page) -> None:
@@ -808,6 +855,10 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     results.check("認識結果を正しい側へ表示", "Corrected hello." in page.locator("#rows").inner_text())
     results.check("翻訳列を埋める", "修正後のこんにちは。" in page.locator("#rows").inner_text())
     results.check("補正文が元文を置き換える", any(s["raw"] != s["text"] for s in segments))
+    page.evaluate(
+        "window.__alt.injectForTest('Low confidence','en',[{text:'Low confidence',confidence:0.2}])"
+    )
+    page.locator("mark.low").first.wait_for()
     results.check("低信頼語をマークする", page.locator("mark.low").count() >= 1)
 
     if browser_name == "Chromium":
@@ -821,12 +872,28 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     page.evaluate("window.__alt.injectForTest('quota-trigger','en')")
     page.locator("#rows").get_by_text("翻訳できませんでした").wait_for(timeout=18000)
     results.check("OpenAI 429で区間を失敗表示", "翻訳できませんでした" in page.locator("#rows").inner_text())
-    results.check("OpenAI残高不足を区別", "残高がありません" in page.locator("#banner").inner_text())
+    results.check("OpenAI残高不足を区別", "残高不足" in page.locator("#banner").inner_text())
     results.check("OpenAI残高不足は再試行しない", stats.get("quota_requests") == 1, str(stats))
+
+    page.evaluate("window.__alt.injectForTest('hard-limit-trigger','en')")
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'hard-limit-trigger' && s.status === 'error')",
+        timeout=10000,
+    )
+    results.check(
+        "OpenAI請求上限を混雑と誤判定しない",
+        "残高不足" in page.locator("#banner").inner_text(),
+        page.locator("#banner").inner_text(),
+    )
+    results.check(
+        "OpenAI請求上限は再試行しない",
+        stats.get("hard_limit_requests") == 1,
+        str(stats),
+    )
 
     page.evaluate("window.__alt.injectForTest('rate-trigger','en')")
     page.wait_for_function(
-        "document.querySelector('#banner').textContent.includes('混み合っています')",
+        "document.querySelector('#banner').textContent.includes('再試行')",
         timeout=5000,
     )
     results.check("OpenAI rate limitの再試行を表示", "再試行" in page.locator("#banner").inner_text())
@@ -845,11 +912,70 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     results.check("OpenAI model_not_foundにモデル名を表示", "gpt-6-luna" in banner, banner)
     results.check("OpenAI model_not_foundで別モデルを案内", "gpt-6.2-sol" in banner, banner)
 
+    page.wait_for_function(
+        "window.__alt.state.segments.every(s => s.status !== 'translating')",
+        timeout=10000,
+    )
+    before_batches = stats.get("batch_requests", 0)
+    page.evaluate(
+        """
+        window.__alt.state.segments.splice(0);
+        window.__alt.injectForTest('batch-one','en');
+        window.__alt.injectForTest('batch-two','en');
+        window.__alt.injectForTest('batch-three','en');
+        """
+    )
+    page.wait_for_timeout(3000)
+    batch_state = page.evaluate(
+        "window.__alt.state.segments.filter(s => s.raw.startsWith('batch-')).map(s => ({raw:s.raw,status:s.status,translation:s.translation}))"
+    )
+    results.check(
+        "同時に積み上がった3区間を1リクエストへまとめる",
+        len(batch_state) == 3
+        and all(item["status"] == "ok" for item in batch_state)
+        and all(item["translation"].startswith("一括翻訳") for item in batch_state),
+        f"stats={stats}, segments={batch_state}",
+    )
+
+    page.locator("#btnSettings").click()
+    log_text = page.locator("#diagnosticLog").inner_text()
+    results.check("診断ログにDeepgram応答内訳", "Results" in log_text and "empty" in log_text, log_text[-500:])
+    results.check(
+        "診断ログにOpenAI生エラー",
+        "billing_hard_limit_reached" in log_text and "rate_limit_exceeded" in log_text,
+        log_text[-500:],
+    )
+    results.check("診断ログにキーを含めない", OPENAI_KEY not in log_text and DEEPGRAM_KEY not in log_text)
+    page.evaluate("document.querySelector('#dlgSettings').close()")
+
+    page.evaluate("document.activeElement?.blur()")
     page.keyboard.press("Space")
     page.locator("#status").get_by_text("停止しました").wait_for(timeout=15000)
     results.check("スペースキーで停止", page.locator("#btnStart").get_attribute("aria-pressed") == "false")
     if browser_name == "Chromium":
-        results.check("停止時に最後の語をflush", "Last words" in page.locator("#rows").inner_text())
+        page.wait_for_function(
+            "window.__alt.state.segments.some(s => s.raw === 'Last words')",
+            timeout=3000,
+        )
+        results.check(
+            "停止時に最後の語をflush",
+            page.evaluate("window.__alt.state.segments.some(s => s.raw === 'Last words')"),
+        )
+
+    # transcriptがありwordsが省略された最終応答も捨てない。
+    page.evaluate(
+        """
+        window.__alt.state.deepgram.message(JSON.stringify({
+          type: 'Results', is_final: true, speech_final: true, start: 8, duration: 1,
+          channel: { alternatives: [{ transcript: 'Transcript only.', words: [] }] }
+        }));
+        """
+    )
+    page.wait_for_function("window.__alt.state.segments.some(s => s.raw === 'Transcript only.')")
+    results.check(
+        "Deepgramのwords省略応答も表示",
+        page.evaluate("window.__alt.state.segments.some(s => s.raw === 'Transcript only.')"),
+    )
 
 
 def audio_without_transcript(page: Page, results: Results, stats: dict) -> None:

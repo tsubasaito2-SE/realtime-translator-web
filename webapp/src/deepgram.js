@@ -2,6 +2,7 @@ import { Segmenter, containsJapanese, join } from "./segmenter.js";
 
 const RATE = 16000;
 const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+const FATAL_CLOSE_CODES = new Set([1002, 1003, 1007, 1008]);
 const MAX_BUFFER_SAMPLES = RATE * 120;
 
 export function deepgramUrl(language, keyterms = []) {
@@ -19,6 +20,11 @@ export function deepgramUrl(language, keyterms = []) {
     utterance_end_ms: "1000",
     vad_events: "true",
   });
+  if (deepgramLanguage === "multi") {
+    // このアプリの対象言語だけをヒントにして、短い発話の言語判定を安定させる。
+    query.append("language_hint", "ja");
+    query.append("language_hint", "en");
+  }
   keyterms
     .filter((term) => term && !/[,;\r\n]/.test(term))
     .slice(0, 50)
@@ -78,7 +84,9 @@ export class DeepgramStream {
 
   connect() {
     this.onStatus("Deepgram に接続しています…");
-    const socket = new WebSocket(deepgramUrl(this.language, this.keyterms), [
+    const url = deepgramUrl(this.language, this.keyterms);
+    this.onLog?.("接続", { url });
+    const socket = new WebSocket(url, [
       "token",
       this.key,
     ]);
@@ -87,16 +95,18 @@ export class DeepgramStream {
 
     socket.onopen = () => this.opened(socket);
     socket.onmessage = (event) => this.message(event.data);
-    socket.onerror = () => {};
-    socket.onclose = () => this.closed(socket);
+    socket.onerror = () => this.onLog?.("WebSocketエラー");
+    socket.onclose = (event) => this.closed(socket, event);
   }
 
   opened(socket) {
     if (socket !== this.socket) return;
-    this.attempt = 0;
+    // 接続直後に閉じる構成エラーでも回数がリセットされないよう、
+    // 有効な認識応答を受け取るまで attempt は維持する。
     this.connectionStart = this.finalizedSample;
     this.sentSamples = this.finalizedSample;
     this.onStatus("録音中");
+    this.onLog?.("接続完了", { protocol: socket.protocol || "不明" });
     this.resendUnfinalized(socket);
     this.keepAliveTimer = window.setInterval(() => this.keepAlive(), 1000);
   }
@@ -156,16 +166,33 @@ export class DeepgramStream {
     this.lastSendAt = Date.now();
   }
 
-  closed(socket) {
+  closed(socket, event = {}) {
     if (socket !== this.socket) return;
     clearInterval(this.keepAliveTimer);
+    this.onLog?.("切断", {
+      code: event.code ?? "不明",
+      reason: event.reason || "",
+      clean: event.wasClean ?? false,
+    });
     if (this.stopping) {
       this.finishStop();
       return;
     }
-    const delay = RETRY_DELAYS[Math.min(this.attempt, RETRY_DELAYS.length - 1)];
+    const code = event.code ?? 1006;
+    const reason = event.reason || "理由なし";
+    const fatal = FATAL_CLOSE_CODES.has(code) || code >= 4000;
+    if (fatal || this.attempt >= RETRY_DELAYS.length) {
+      this.onStatus(
+        `Deepgram が切断しました（code ${code}: ${reason}）。設定と診断ログを確認してください`,
+      );
+      this.onLog?.("再接続を停止", { code, reason, attempts: this.attempt });
+      return;
+    }
+    const delay = RETRY_DELAYS[this.attempt];
     this.attempt += 1;
-    this.onStatus(`接続が切れました。${delay / 1000}秒後に再接続します…`);
+    this.onStatus(
+      `Deepgram が切断しました（code ${code}: ${reason}）。${delay / 1000}秒後に再接続します…`,
+    );
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = window.setTimeout(() => {
       if (!this.stopping) this.connect();
@@ -180,6 +207,8 @@ export class DeepgramStream {
       return;
     }
     this.onMessage?.(message);
+    // サーバーから正常な応答が届いた接続だけを安定接続とみなす。
+    if (message.type === "Results" || message.type === "Metadata") this.attempt = 0;
     if (message.type === "Error") {
       this.onStatus(
         `音声認識エラー: ${message.description || message.message || "不明"}`,
@@ -197,7 +226,21 @@ export class DeepgramStream {
 
   handleResults(message) {
     const alternative = message.channel?.alternatives?.[0] || {};
-    const words = this.words(alternative);
+    let words = this.words(alternative);
+    // transcriptが返ってもwordsが省略される応答を捨てない。
+    if (!words.length && alternative.transcript?.trim()) {
+      const start = Number(message.start) || 0;
+      words = [{
+        text: alternative.transcript.trim(),
+        start: start + this.connectionStart / RATE,
+        end: start + (Number(message.duration) || 0) + this.connectionStart / RATE,
+        confidence: Number(alternative.confidence) || 1,
+        lang: this.normalizeLanguage(
+          alternative.languages?.[0],
+          alternative.transcript,
+        ),
+      }];
+    }
     if (!message.is_final) {
       const live = join([...this.segmenter.pending, ...words]);
       const language =

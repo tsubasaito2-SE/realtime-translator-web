@@ -922,6 +922,19 @@ textarea {
   font-size: 13px;
   white-space: pre-wrap;
 }
+
+.diagnostic-log {
+  max-width: 100%;
+  max-height: min(34dvh, 18rem);
+  margin: 0 0 0.75rem;
+  padding: 0.75rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  font: 0.78rem/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
 .row-actions {
   display: flex;
   gap: 8px;

@@ -1,4 +1,5 @@
 import { AudioCapture } from "./audio.js";
+import { DiagnosticLog } from "./diagnostic-log.js";
 import { checkDeepgram, DeepgramStream } from "./deepgram.js";
 import {
   download,
@@ -34,6 +35,8 @@ const DEFAULTS = {
   audioDefaultsVersion: 2,
 };
 
+const diagnosticLog = new DiagnosticLog(() => Object.values(apiKeys()));
+
 const state = {
   settings: loadSettings(),
   recording: false,
@@ -64,12 +67,22 @@ const state = {
     lowSince: 0,
     noTranscriptWarned: false,
     lowWarned: false,
+    openaiRequests: [],
+    openaiTokens: [],
   },
 };
 
 function loadSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    const modelMigrations = {
+      "gpt-4o-mini": "gpt-6-luna",
+      "gpt-4o": "gpt-6.2-sol",
+    };
+    if (modelMigrations[saved.model]) {
+      saved.model = modelMigrations[saved.model];
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
+    }
     if (saved.audioDefaultsVersion !== 2) {
       Object.assign(saved, {
         // 旧版のiOS既定値も一度だけ安全な組み合わせへ移行する。
@@ -326,7 +339,27 @@ const translationQueue = new TranslationQueue(() => ({
   context: state.segments,
   onDone: finishTranslation,
   onError: (message) => showBanner(message, "#optOpenAI"),
+  onMetric: handleOpenAiMetric,
+  onApiError: (details) => diagnosticLog.add("OpenAI", "APIエラー", details),
 }));
+
+function handleOpenAiMetric(metric) {
+  const now = Date.now();
+  if (metric.type === "request") {
+    state.metrics.openaiRequests.push(now);
+    diagnosticLog.add("OpenAI", "送信", metric);
+  } else if (metric.type === "response") {
+    state.metrics.openaiTokens.push({ at: now, tokens: metric.inputTokens || 0 });
+    diagnosticLog.add("OpenAI", "応答", metric);
+  } else if (metric.type === "coalesced") {
+    diagnosticLog.add("OpenAI", "待ち行列を一括送信", metric);
+  }
+  state.metrics.openaiRequests = state.metrics.openaiRequests
+    .filter((at) => now - at < 60000);
+  state.metrics.openaiTokens = state.metrics.openaiTokens
+    .filter((item) => now - item.at < 60000);
+  updateDiagnostics();
+}
 
 function finishTranslation(segment, result) {
   Object.assign(segment, result, { text: result.corrected || segment.raw });
@@ -382,6 +415,7 @@ async function start() {
         state.metrics.reconnects += 1;
         state.metrics.resentSamples += samples;
       },
+      onLog: (message, details) => diagnosticLog.add("Deepgram", message, details),
     });
     state.deepgram.start();
     state.capture = new AudioCapture({
@@ -514,6 +548,9 @@ function updateDiagnostics() {
     values.length
       ? `${Math.round(values.reduce((sum, value) => sum + value, 0) / values.length)} ms`
       : "—";
+  const now = Date.now();
+  const requests = state.metrics.openaiRequests.filter((at) => now - at < 60000);
+  const tokens = state.metrics.openaiTokens.filter((item) => now - item.at < 60000);
   $("#diag").textContent = [
     `状態: ${state.recording ? "録音中" : "停止"}`,
     `区間: ${state.segments.length}`,
@@ -525,11 +562,19 @@ function updateDiagnostics() {
     `送信: ${state.metrics.framesPerSecond} frames/s（正常値 10）`,
     `AudioContext: ${state.metrics.contextRate || "—"} Hz (${state.metrics.contextState})`,
     `トラック: ${formatTrackSettings(state.metrics.trackSettings)}`,
+    `OpenAI: ${requests.length} requests/min, ${tokens.reduce((sum, item) => sum + item.tokens, 0)} input tokens/min`,
   ].join("\n");
+  renderDiagnosticLog();
 }
 
 function updateAudioInfo(info) {
   Object.assign(state.metrics, info);
+  diagnosticLog.add("マイク", "設定", {
+    contextRate: info.contextRate,
+    contextState: info.contextState,
+    framesPerSecond: info.framesPerSecond,
+    trackSettings: info.trackSettings,
+  });
   updateDiagnostics();
   updateLiveDiagnostics();
 }
@@ -537,6 +582,16 @@ function updateAudioInfo(info) {
 function handleDeepgramMessage(message) {
   state.metrics.deepgramMessages += 1;
   const transcript = message.channel?.alternatives?.[0]?.transcript || "";
+  if (message.type === "Results") {
+    diagnosticLog.add("Deepgram", "Results", {
+      final: Boolean(message.is_final),
+      speechFinal: Boolean(message.speech_final),
+      empty: !transcript,
+      characters: transcript.length,
+    });
+  } else {
+    diagnosticLog.add("Deepgram", message.type || "不明な応答");
+  }
   if (transcript) {
     state.metrics.recognizedChars += transcript.length;
     state.metrics.lastRecognizedAt = performance.now();
@@ -544,6 +599,11 @@ function handleDeepgramMessage(message) {
     state.metrics.noTranscriptWarned = false;
   }
   updateLiveDiagnostics();
+}
+
+function renderDiagnosticLog() {
+  const element = $("#diagnosticLog");
+  if (element) element.textContent = diagnosticLog.text();
 }
 
 function monitorAudio(details) {
@@ -791,6 +851,7 @@ function bindControls() {
     updateSetting("gainDb", Number(event.target.value));
   $("#optMic").onchange = (event) => updateSetting("mic", event.target.value);
   $("#btnMicTest").onclick = runMicTest;
+  $("#copyDiagnosticLog").onclick = () => copyText(diagnosticLog.text());
   $("#saveGlossary").onclick = () => {
     state.settings.glossary = $("#glossary").value;
     saveSettings();
@@ -835,6 +896,7 @@ function updateSetting(name, value) {
 }
 
 function init() {
+  diagnosticLog.onChange = renderDiagnosticLog;
   bindControls();
   const keys = apiKeys();
   $("#optOpenAI").value = masked(keys.openai);
