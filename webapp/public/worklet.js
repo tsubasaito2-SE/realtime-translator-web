@@ -1,4 +1,4 @@
-import { StreamingResampler } from "./resampler.js";
+import { SpeechGainProcessor, StreamingResampler } from "./resampler.js";
 
 // 端末レートの音声を 16 kHz / mono / PCM16 LE の100 msフレームへ変換する。
 class Pcm16kProcessor extends AudioWorkletProcessor {
@@ -6,6 +6,10 @@ class Pcm16kProcessor extends AudioWorkletProcessor {
     super();
     this.inputRate = options.processorOptions?.inputRate || sampleRate;
     this.resampler = new StreamingResampler(this.inputRate);
+    this.gainProcessor = new SpeechGainProcessor({
+      mode: options.processorOptions?.gainMode,
+      gainDb: options.processorOptions?.gainDb,
+    });
     this.frame = new Int16Array(1600);
     this.fill = 0;
     this.sumSquares = 0;
@@ -24,7 +28,7 @@ class Pcm16kProcessor extends AudioWorkletProcessor {
         : channels[0][index];
     }
     for (const sample of this.resampler.process(mono)) {
-      this.push(sample);
+      this.push(this.gainProcessor.process(sample));
     }
     return true;
   }
@@ -38,8 +42,9 @@ class Pcm16kProcessor extends AudioWorkletProcessor {
     if (this.fill !== 1600) {
       return;
     }
+    const stats = this.gainProcessor.takeStats();
     const rms = Math.sqrt(this.sumSquares / this.frame.length);
-    this.port.postMessage({ pcm: this.frame, rms, peak: this.peak }, [this.frame.buffer]);
+    this.port.postMessage({ pcm: this.frame, ...stats, rms, peak: this.peak }, [this.frame.buffer]);
     this.frame = new Int16Array(1600);
     this.fill = 0;
     this.sumSquares = 0;

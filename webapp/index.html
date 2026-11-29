@@ -12,6 +12,7 @@
       content="日本語と英語をリアルタイムで文字起こし・翻訳します"
     />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <title>リアルタイム翻訳</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
@@ -64,7 +65,15 @@
         <div class="pane-head">
           <span>日本語</span><button class="mini" data-copy="ja">コピー</button>
         </div>
-        <div id="paneJa" class="scroller"></div>
+        <div class="pane-content">
+          <div id="empty" class="empty">
+            <p>「翻訳開始」を押して話してください。</p>
+            <p class="sub">
+              音声はDeepgramへ、認識した文字はOpenAIへ送信されます。私たちのサーバーは使用しません。
+            </p>
+          </div>
+          <div id="paneJa" class="scroller"></div>
+        </div>
       </section>
       <section class="pane" data-col="en">
         <div class="pane-head">
@@ -73,7 +82,7 @@
         <div id="paneEn" class="scroller"></div>
       </section>
       <button id="btnLatest" class="latest" hidden>最新へ ↓</button>
-      <div id="empty" class="empty">
+      <div id="emptyWide" class="empty empty-wide">
         <p>「翻訳開始」を押して話してください。</p>
         <p class="sub">
           音声はDeepgramへ、認識した文字はOpenAIへ送信されます。私たちのサーバーは使用しません。
@@ -92,7 +101,10 @@
       <button id="btnStart" class="start">
         <span class="dot"></span><span class="label">翻訳開始</span>
       </button>
-      <div class="meter"><div id="level" class="level"></div></div>
+      <div class="audio-live">
+        <div class="meter"><div id="level" class="level"></div></div>
+        <small id="liveDiag">入力 — dBFS・送信 0 fps・応答 0・文字 0</small>
+      </div>
     </footer>
     <dialog id="dlgSettings" class="sheet">
       <form method="dialog" class="sheet-body">
@@ -153,6 +165,15 @@
           ><label class="check"
             ><input id="optAgc" type="checkbox" />音量を自動で整える</label
           >
+          <label class="field"
+            >マイク感度<select id="optGainMode">
+              <option value="auto">自動</option>
+              <option value="manual">手動</option>
+            </select></label
+          ><label id="manualGainField" class="field" hidden
+            >手動ゲイン <output id="gainOut">+0 dB</output
+            ><input id="optGainDb" type="range" min="0" max="30" step="1"
+          /></label>
           <div class="mic-test">
             <button type="button" id="btnMicTest">マイクテスト（5秒）</button>
             <p id="micTestStatus" class="hint" role="status">

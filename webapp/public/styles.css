@@ -508,6 +508,22 @@ body[data-swapped] .rows .row > .cell[data-col="ja"] {
   }
 }
 
+.banner {
+  padding-left: max(12px, var(--safe-left));
+  padding-right: max(12px, var(--safe-right));
+}
+
+@media (max-width: 1100px) {
+  .stage {
+    margin-left: var(--safe-left);
+    margin-right: var(--safe-right);
+  }
+}
+
+.toast {
+  max-width: calc(100vw - var(--safe-left) - var(--safe-right) - 24px);
+}
+
 /* ---- 下部の操作 ---- */
 .controls {
   display: grid;
@@ -599,6 +615,22 @@ body[data-swapped] .rows .row > .cell[data-col="ja"] {
   overflow: hidden;
   border: 1px solid var(--line);
 }
+.audio-live {
+  justify-self: end;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.audio-live small {
+  color: var(--text-2);
+  font-size: clamp(10px, 2.8vw, 12px);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.audio-live .meter {
+  justify-self: stretch;
+}
 .level {
   height: 100%;
   width: 0%;
@@ -636,6 +668,11 @@ body[data-swapped] .rows .row > .cell[data-col="ja"] {
     order: -1;
     width: 100%;
     height: 8px;
+  }
+  .audio-live {
+    order: -1;
+    width: 100%;
+    justify-self: stretch;
   }
 }
 
@@ -688,6 +725,88 @@ body[data-swapped] .rows .row > .cell[data-col="ja"] {
   }
   .empty .sub {
     display: none;
+  }
+}
+
+.pane-content {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.pane-content > .empty,
+.pane-content > .scroller {
+  grid-area: 1 / 1;
+}
+
+.pane-content > .empty {
+  padding: 12px;
+  place-self: stretch;
+}
+
+.empty-wide {
+  position: absolute;
+  inset: 0;
+  display: grid;
+}
+
+@media (max-width: 1100px) {
+  .empty-wide {
+    display: none;
+  }
+
+  .pane-content > .empty {
+    padding: 12px;
+  }
+}
+
+/* 横向きのノッチ側にも必ず余白を残す。 */
+.topbar {
+  padding-left: max(12px, var(--safe-left));
+  padding-right: max(12px, var(--safe-right));
+}
+
+.sheet {
+  width: calc(100vw - var(--safe-left) - var(--safe-right) - 32px);
+  max-width: 640px;
+}
+
+.sheet.wide {
+  width: calc(100vw - var(--safe-left) - var(--safe-right) - 32px);
+  max-width: 1100px;
+}
+
+@media (max-width: 1100px) and (orientation: landscape) {
+  .langbar {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 0.72fr);
+    padding-left: max(8px, var(--safe-left));
+    padding-right: max(8px, var(--safe-right));
+  }
+
+  .lb-dst,
+  .lb-dst strong {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .ghost {
+    min-height: 38px;
+    padding: 4px 10px;
+  }
+
+  .langbar .langs button {
+    min-height: 36px;
+  }
+
+  .start {
+    min-height: 44px;
+    padding-top: 6px;
+    padding-bottom: 6px;
   }
 }
 
@@ -925,4 +1044,260 @@ mark.low {
   color: var(--muted);
   text-align: center;
   font-size: 0.85rem;
+}
+
+/* iOSの大きな文字・幅広フォントでも、文字を枠内に収める。 */
+body {
+  font-family:
+    -apple-system,
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
+    system-ui,
+    sans-serif;
+}
+
+button,
+select,
+input,
+textarea {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+button {
+  white-space: normal;
+  word-break: break-word;
+}
+
+.topbar,
+.topnav,
+.lb-side,
+.col-head,
+.pane-head,
+.sheet-head,
+.row-actions,
+.history li {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.brand,
+.status,
+.lb-cap,
+.sel-cap,
+.history .h-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+.brand {
+  font-size: clamp(14px, 4vw, 17px);
+}
+
+.status {
+  font-size: clamp(13px, 3.7vw, 15px);
+  line-height: 1.4;
+}
+
+.ghost {
+  font-size: clamp(14px, 4vw, 16px);
+}
+
+.mini {
+  font-size: clamp(12px, 3.6vw, 14px);
+}
+
+.banner {
+  font-size: clamp(13px, 3.8vw, 15px);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.lb-cap,
+.sel-cap {
+  font-size: clamp(12px, 3.5vw, 14px);
+}
+
+.lb-name {
+  font-size: clamp(15px, 4.5vw, 20px);
+  overflow-wrap: anywhere;
+}
+
+.langbar .langs button,
+.langs button {
+  font-size: clamp(12px, 4vw, 17px);
+  line-height: 1.4;
+}
+
+.empty {
+  position: relative;
+  inset: auto;
+  grid-column: 1;
+  grid-row: 2;
+  z-index: 2;
+  min-width: 0;
+  height: auto;
+  font-size: clamp(14px, 4.2vw, 18px);
+  line-height: 1.45;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
+.empty .sub {
+  font-size: clamp(12px, 3.5vw, 15px);
+}
+
+.text,
+.cell,
+.block,
+.raw,
+.gap,
+.viewer,
+.viewer .row > div,
+.hint,
+.mono {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.col-head,
+.pane-head {
+  font-size: clamp(14px, 4vw, 17px);
+  line-height: 1.4;
+}
+
+.swap {
+  width: auto;
+  height: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 13px;
+  font-size: clamp(18px, 5vw, 22px);
+}
+
+.start {
+  min-width: 0;
+  height: auto;
+  font-size: clamp(17px, 5vw, 22px);
+  line-height: 1.4;
+}
+
+.sheet-head h2 {
+  font-size: clamp(17px, 5vw, 20px);
+}
+
+.field,
+.check,
+.history .h-title,
+.viewer .row > div {
+  font-size: clamp(14px, 4vw, 16px);
+}
+
+.hint {
+  font-size: clamp(12px, 3.6vw, 14px);
+}
+
+.toast {
+  font-size: clamp(13px, 3.8vw, 15px);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1100px) {
+  .stage {
+    min-height: 50.1dvh;
+  }
+
+  .pane[data-col="ja"] {
+    grid-row: 1;
+  }
+
+  .pane[data-col="en"] {
+    grid-row: 2;
+  }
+
+  body[data-swapped] .pane[data-col="ja"] {
+    grid-row: 2;
+  }
+
+  body[data-swapped] .pane[data-col="en"] {
+    grid-row: 1;
+  }
+
+  .empty {
+    grid-row: 1;
+    align-self: stretch;
+    padding: clamp(54px, 14vw, 72px) 16px 10px;
+    font-size: clamp(13px, 3.8vw, 16px);
+  }
+
+  .langbar .langs,
+  .sources {
+    min-width: 0;
+  }
+}
+
+@media (max-width: 1100px) and (orientation: landscape) {
+  .empty {
+    height: auto;
+    overflow: visible;
+    padding: clamp(44px, 8vw, 58px) 12px 6px;
+    font-size: clamp(11px, 2.4vw, 14px);
+    line-height: 1.4;
+  }
+}
+
+/* dialogの旧指定より後で、横向きsafe areaを確実に反映する。 */
+.sheet,
+.sheet.wide {
+  width: calc(100vw - var(--safe-left) - var(--safe-right) - 32px);
+}
+
+.sheet {
+  max-width: 640px;
+}
+
+.sheet.wide {
+  max-width: 1100px;
+}
+
+@media (max-width: 1100px) {
+  .controls {
+    padding-top: 4px;
+    gap: 4px;
+  }
+
+  .start {
+    min-height: 56px;
+  }
+}
+
+/* 空表示はペイン見出しの外側ではなく、スクロール領域だけを使う。 */
+.pane-content > .empty {
+  position: relative;
+  inset: auto;
+  grid-area: 1 / 1;
+  height: auto;
+  padding: 12px;
+  place-self: stretch;
+}
+
+.empty-wide {
+  position: absolute;
+  inset: 0;
+  display: grid;
+}
+
+@media (max-width: 1100px) {
+  .empty-wide {
+    display: none;
+  }
+
+  .pane-content > .empty {
+    padding: 12px;
+  }
 }

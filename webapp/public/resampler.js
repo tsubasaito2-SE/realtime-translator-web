@@ -64,3 +64,68 @@ export class StreamingResampler {
     return output;
   }
 }
+
+export class SpeechGainProcessor {
+  constructor(options = {}) {
+    this.mode = options.mode || "auto";
+    this.manualGain = 10 ** ((options.gainDb || 0) / 20);
+    this.maxGain = 10 ** (30 / 20);
+    // 音節内のピーク追従を考慮し、長時間RMSが約-20 dBFSになる値。
+    this.targetRms = 10 ** (-16.5 / 20);
+    this.gateThreshold = 10 ** (-58 / 20);
+    this.envelope = 0;
+    this.gain = this.mode === "auto" ? 1 : this.manualGain;
+    this.rawSquares = 0;
+    this.outputSquares = 0;
+    this.peak = 0;
+    this.count = 0;
+  }
+
+  process(value) {
+    const square = value * value;
+    const envelopeRate = square > this.envelope ? 0.003 : 0.00015;
+    this.envelope += (square - this.envelope) * envelopeRate;
+    const rms = Math.sqrt(Math.max(0, this.envelope));
+    const gated = rms < this.gateThreshold;
+    let wanted = this.manualGain;
+    if (this.mode === "auto") {
+      wanted = gated
+        ? (rms > 1e-7 ? this.maxGain : 1)
+        : Math.min(this.maxGain, this.targetRms / Math.max(rms, 1e-6));
+    }
+    const gainRate = wanted < this.gain ? 0.0025 : 0.00025;
+    this.gain += (wanted - this.gain) * gainRate;
+    const amplified = gated ? 0 : value * this.gain;
+    const output = this.limit(amplified);
+    this.rawSquares += square;
+    this.outputSquares += output * output;
+    this.peak = Math.max(this.peak, Math.abs(output));
+    this.count += 1;
+    return output;
+  }
+
+  limit(value) {
+    const magnitude = Math.abs(value);
+    if (magnitude <= 0.8) {
+      return value;
+    }
+    const limited = 0.8 + 0.2 * Math.tanh((magnitude - 0.8) / 0.2);
+    return Math.sign(value) * Math.min(1, limited);
+  }
+
+  takeStats() {
+    const divisor = Math.max(1, this.count);
+    const stats = {
+      rawRms: Math.sqrt(this.rawSquares / divisor),
+      rms: Math.sqrt(this.outputSquares / divisor),
+      peak: this.peak,
+      gainDb: 20 * Math.log10(Math.max(this.gain, 1e-6)),
+      maxGain: this.mode === "auto" && this.gain >= this.maxGain * 0.95,
+    };
+    this.rawSquares = 0;
+    this.outputSquares = 0;
+    this.peak = 0;
+    this.count = 0;
+    return stats;
+  }
+}

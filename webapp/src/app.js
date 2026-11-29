@@ -26,8 +26,12 @@ const DEFAULTS = {
   glossary: "",
   mic: "",
   noise: false,
-  echo: true,
+  // iOSのvoice processingで極端に小さくなる端末があるため、echo/noiseは既定OFF。
+  echo: false,
   agc: true,
+  gainMode: "auto",
+  gainDb: 12,
+  audioDefaultsVersion: 2,
 };
 
 const state = {
@@ -53,14 +57,34 @@ const state = {
     contextRate: 0,
     contextState: "—",
     trackSettings: {},
+    deepgramMessages: 0,
+    recognizedChars: 0,
+    lastRecognizedAt: 0,
+    audibleSince: 0,
+    lowSince: 0,
+    noTranscriptWarned: false,
+    lowWarned: false,
   },
 };
 
 function loadSettings() {
   try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    if (saved.audioDefaultsVersion !== 2) {
+      Object.assign(saved, {
+        // 旧版のiOS既定値も一度だけ安全な組み合わせへ移行する。
+        noise: false,
+        echo: false,
+        agc: true,
+        gainMode: "auto",
+        gainDb: 12,
+        audioDefaultsVersion: 2,
+      });
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(saved));
+    }
     return {
       ...DEFAULTS,
-      ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}"),
+      ...saved,
     };
   } catch {
     return { ...DEFAULTS };
@@ -124,6 +148,10 @@ function applySettings() {
   $("#optNoise").checked = settings.noise;
   $("#optEcho").checked = settings.echo;
   $("#optAgc").checked = settings.agc;
+  $("#optGainMode").value = settings.gainMode;
+  $("#optGainDb").value = settings.gainDb;
+  $("#gainOut").textContent = `+${settings.gainDb} dB`;
+  $("#manualGainField").hidden = settings.gainMode !== "manual";
   $("#optModel").value = settings.model;
   $("#glossary").value = settings.glossary;
   $$("[data-lang]").forEach((button) => {
@@ -216,7 +244,9 @@ function renderMobile() {
 function renderAll() {
   for (const segment of state.segments) renderSegment(segment);
   renderMobile();
-  $("#empty").hidden = Boolean(state.segments.length || state.liveElement);
+  const hasContent = Boolean(state.segments.length || state.liveElement);
+  $("#empty").hidden = hasContent;
+  $("#emptyWide").hidden = hasContent;
   if (state.following) scrollToBottom();
 }
 
@@ -238,6 +268,7 @@ function renderLive(text, language) {
   $("#rows").append(row);
   state.liveElement = row;
   $("#empty").hidden = true;
+  $("#emptyWide").hidden = true;
   state.metrics.interim.push(performance.now() - started);
   if (state.following) scrollToBottom();
 }
@@ -314,6 +345,15 @@ async function start() {
     return;
   }
   state.recording = true;
+  Object.assign(state.metrics, {
+    deepgramMessages: 0,
+    recognizedChars: 0,
+    lastRecognizedAt: 0,
+    audibleSince: 0,
+    lowSince: 0,
+    noTranscriptWarned: false,
+    lowWarned: false,
+  });
   state.session = {
     id: crypto.randomUUID(),
     startedAt: new Date().toISOString(),
@@ -335,6 +375,7 @@ async function start() {
       keyterms: glossaryTerms(),
       onLive: renderLive,
       onSegment: addSegment,
+      onMessage: handleDeepgramMessage,
       onStatus: setStatus,
       onGap: addGap,
       onResend: (samples) => {
@@ -349,11 +390,15 @@ async function start() {
       noiseSuppression: state.settings.noise,
       echoCancellation: state.settings.echo,
       autoGainControl: state.settings.agc,
+      gainMode: state.settings.gainMode,
+      gainDb: state.settings.gainDb,
       onFrame: (pcm) => state.deepgram.send(pcm),
-      onLevel: (rms, peak) => {
+      onLevel: (rms, peak, details) => {
         $("#level").style.width = `${Math.min(100, peak * 180)}%`;
         state.metrics.inputRms = rms;
         state.metrics.inputPeak = peak;
+        monitorAudio(details || { rms, peak });
+        updateLiveDiagnostics();
       },
       onInfo: updateAudioInfo,
       onTrouble: (_, message) => addGap(message),
@@ -486,6 +531,54 @@ function updateDiagnostics() {
 function updateAudioInfo(info) {
   Object.assign(state.metrics, info);
   updateDiagnostics();
+  updateLiveDiagnostics();
+}
+
+function handleDeepgramMessage(message) {
+  state.metrics.deepgramMessages += 1;
+  const transcript = message.channel?.alternatives?.[0]?.transcript || "";
+  if (transcript) {
+    state.metrics.recognizedChars += transcript.length;
+    state.metrics.lastRecognizedAt = performance.now();
+    state.metrics.audibleSince = 0;
+    state.metrics.noTranscriptWarned = false;
+  }
+  updateLiveDiagnostics();
+}
+
+function monitorAudio(details) {
+  const now = performance.now();
+  const audible = details.rms >= 0.01;
+  if (audible) {
+    state.metrics.audibleSince ||= now;
+    const lastText = state.metrics.lastRecognizedAt || state.metrics.audibleSince;
+    if (!state.metrics.noTranscriptWarned && now - lastText >= 10000) {
+      state.metrics.noTranscriptWarned = true;
+      showBanner(
+        "音は届いていますが文字になっていません。話す言葉の設定（英語/日本語/自動）を確認してください",
+      );
+    }
+  } else {
+    state.metrics.audibleSince = 0;
+  }
+  if (details.maxGain && details.rms < 0.003) {
+    state.metrics.lowSince ||= now;
+    if (!state.metrics.lowWarned && now - state.metrics.lowSince >= 5000) {
+      state.metrics.lowWarned = true;
+      showBanner("マイクの音が小さすぎます。iPhone を口に近づけてください");
+    }
+  } else {
+    state.metrics.lowSince = 0;
+    state.metrics.lowWarned = false;
+  }
+}
+
+function updateLiveDiagnostics() {
+  const rms = Math.max(state.metrics.inputRms, 1e-8);
+  const dbfs = Math.max(-96, 20 * Math.log10(rms));
+  $("#liveDiag").textContent =
+    `入力 ${dbfs.toFixed(1)} dBFS・送信 ${state.metrics.framesPerSecond} fps・`
+    + `応答 ${state.metrics.deepgramMessages}・文字 ${state.metrics.recognizedChars}`;
 }
 
 function formatTrackSettings(settings = {}) {
@@ -544,6 +637,8 @@ async function runMicTest() {
     noiseSuppression: state.settings.noise,
     echoCancellation: state.settings.echo,
     autoGainControl: state.settings.agc,
+    gainMode: state.settings.gainMode,
+    gainDb: state.settings.gainDb,
     onFrame: (pcm) => chunks.push(new Int16Array(pcm)),
     onLevel: (rms, peak) => {
       meter.value = peak;
@@ -565,6 +660,15 @@ async function runMicTest() {
     }
     playback.src = URL.createObjectURL(pcmWave(chunks));
     playback.hidden = false;
+    playback.onplay = () => {
+      try {
+        if (navigator.audioSession && "type" in navigator.audioSession) {
+          navigator.audioSession.type = "playback";
+        }
+      } catch {
+        // AudioSession未対応環境では通常のaudio要素へ任せる。
+      }
+    };
     const track = formatTrackSettings(info.trackSettings);
     status.textContent =
       `完了: peak ${(info.peak || 0).toFixed(4)}, RMS ${(info.rms || 0).toFixed(4)}, `
@@ -681,6 +785,10 @@ function bindControls() {
   $("#optEcho").onchange = (event) =>
     updateSetting("echo", event.target.checked);
   $("#optAgc").onchange = (event) => updateSetting("agc", event.target.checked);
+  $("#optGainMode").onchange = (event) =>
+    updateSetting("gainMode", event.target.value);
+  $("#optGainDb").oninput = (event) =>
+    updateSetting("gainDb", Number(event.target.value));
   $("#optMic").onchange = (event) => updateSetting("mic", event.target.value);
   $("#btnMicTest").onclick = runMicTest;
   $("#saveGlossary").onclick = () => {
@@ -790,6 +898,10 @@ window.__alt = {
   },
   injectForTest: (text, lang = "en", words = []) =>
     addSegment({ text, lang, start: 0, words }),
+  audibleWithoutTextForTest: () => {
+    state.metrics.audibleSince = performance.now() - 10001;
+    monitorAudio({ rms: 0.05, peak: 0.1, maxGain: false });
+  },
 };
 
 init();

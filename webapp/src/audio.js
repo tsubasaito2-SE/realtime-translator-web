@@ -26,13 +26,6 @@ export class AudioCapture {
 
   async start() {
     // iPhone Safari のため、開始クリックから直接 AudioContext を作る。
-    try {
-      if (navigator.audioSession && "type" in navigator.audioSession) {
-        navigator.audioSession.type = "play-and-record";
-      }
-    } catch {
-      // 古いSafariではAudio Sessionの変更が拒否されることがある。
-    }
     this.context = new AudioContext({ latencyHint: "interactive" });
     await this.context.resume();
     this.context.addEventListener("statechange", () => {
@@ -53,13 +46,17 @@ export class AudioCapture {
 
     await this.context.audioWorklet.addModule("./worklet.js");
     this.node = new AudioWorkletNode(this.context, "pcm16k", {
-      processorOptions: { inputRate: this.context.sampleRate },
+      processorOptions: {
+        inputRate: this.context.sampleRate,
+        gainMode: this.options.gainMode,
+        gainDb: this.options.gainDb,
+      },
     });
     this.node.port.onmessage = (event) => {
       this.lastFrameAt = performance.now();
       this.framesThisSecond += 1;
       this.options.onFrame(event.data.pcm);
-      this.options.onLevel?.(event.data.rms, event.data.peak);
+      this.options.onLevel?.(event.data.rms, event.data.peak, event.data);
       this.watchSilence(event.data.rms);
     };
 

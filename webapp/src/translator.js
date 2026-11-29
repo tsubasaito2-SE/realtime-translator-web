@@ -127,7 +127,7 @@ export class TranslationQueue {
     });
     const startedAt = performance.now();
     let lastError;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         const response = await client.responses.create({
           model: options.model,
@@ -155,11 +155,23 @@ export class TranslationQueue {
         return;
       } catch (error) {
         lastError = error;
-        if (attempt === 0)
-          await new Promise((resolve) => setTimeout(resolve, 500));
+        const kind = errorKind(error);
+        if (kind === "quota" || kind === "model" || attempt === 3) {
+          break;
+        }
+        if (kind === "rate") {
+          const seconds = retryDelay(error, attempt);
+          options.onError?.(`混み合っています。${seconds}秒後に再試行`);
+          await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+          continue;
+        }
+        if (attempt >= 1) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
-    options.onError?.(friendlyError(lastError));
+    options.onError?.(friendlyError(lastError, options.model));
     options.onDone(segment, {
       corrected: segment.raw,
       translation: "翻訳できませんでした",
@@ -171,10 +183,43 @@ export class TranslationQueue {
   }
 }
 
-function friendlyError(error) {
+function errorKind(error) {
+  if (error?.status === 429 && error?.code === "insufficient_quota") {
+    return "quota";
+  }
+  if (error?.status === 429) {
+    return "rate";
+  }
+  if (error?.status === 404 && error?.code === "model_not_found") {
+    return "model";
+  }
+  return "other";
+}
+
+function retryDelay(error, attempt) {
+  const headers = error?.headers;
+  const value = headers?.get?.("retry-after")
+    ?? headers?.["retry-after"]
+    ?? headers?.["Retry-After"];
+  const parsed = Number(value);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    return parsed;
+  }
+  return attempt === 0 ? 2 : 5;
+}
+
+function friendlyError(error, model) {
   if (!navigator.onLine) return "オフラインのため翻訳できません";
   if (error?.status === 401) return "OpenAI APIキーが正しくありません";
-  if (error?.status === 429)
-    return "OpenAIの利用上限またはクォータに達しました";
+  if (errorKind(error) === "quota") {
+    return "OpenAI の残高がありません。platform.openai.com の Billing で残高を追加してください";
+  }
+  if (errorKind(error) === "rate") {
+    return "OpenAI が混み合っているため翻訳できませんでした";
+  }
+  if (errorKind(error) === "model") {
+    const other = model === "gpt-6-luna" ? "gpt-6.2-sol" : "gpt-6-luna";
+    return `モデル「${model}」が見つかりません。設定で「${other}」を試してください`;
+  }
   return "OpenAIとの通信に失敗しました";
 }

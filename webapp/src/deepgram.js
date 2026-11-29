@@ -179,6 +179,7 @@ export class DeepgramStream {
     } catch {
       return;
     }
+    this.onMessage?.(message);
     if (message.type === "Error") {
       this.onStatus(
         `音声認識エラー: ${message.description || message.message || "不明"}`,

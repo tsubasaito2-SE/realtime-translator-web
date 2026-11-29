@@ -50,11 +50,19 @@ class Results:
             print(f"FAIL {self.browser}: {name} — {detail}")
 
 
-def openai_route(route) -> None:
+def openai_route_factory(stats: dict):
+    def openai_route(route) -> None:
+        handle_openai_route(route, stats)
+
+    return openai_route
+
+
+def handle_openai_route(route, stats: dict) -> None:
     cors = {
         "Access-Control-Allow-Origin": BASE,
         "Access-Control-Allow-Headers": "Authorization, Content-Type",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Expose-Headers": "retry-after",
     }
     if route.request.method == "OPTIONS":
         route.fulfill(status=204, headers=cors)
@@ -67,8 +75,41 @@ def openai_route(route) -> None:
         route.fulfill(status=200, headers=cors, content_type="application/json", body='{"object":"list","data":[]}')
         return
     body = route.request.post_data or ""
-    if "quota-trigger" in body:
-        route.fulfill(status=429, headers=cors, content_type="application/json", body='{"error":{"message":"quota"}}')
+    triggers = {
+        "quota": body.rfind("quota-trigger"),
+        "rate": body.rfind("rate-trigger"),
+        "model": body.rfind("model-trigger"),
+    }
+    scenario = max(triggers, key=triggers.get)
+    if triggers[scenario] < 0:
+        scenario = "none"
+    if scenario == "quota":
+        stats["quota_requests"] = stats.get("quota_requests", 0) + 1
+        route.fulfill(
+            status=429,
+            headers=cors,
+            content_type="application/json",
+            body='{"error":{"message":"quota","code":"insufficient_quota","type":"insufficient_quota"}}',
+        )
+        return
+    if scenario == "rate":
+        stats["rate_requests"] = stats.get("rate_requests", 0) + 1
+        if stats["rate_requests"] <= 2:
+            route.fulfill(
+                status=429,
+                headers={**cors, "retry-after": "0.5"},
+                content_type="application/json",
+                body='{"error":{"message":"rate","code":"rate_limit_exceeded","type":"rate_limit_exceeded"}}',
+            )
+            return
+    if scenario == "model":
+        stats["model_requests"] = stats.get("model_requests", 0) + 1
+        route.fulfill(
+            status=404,
+            headers=cors,
+            content_type="application/json",
+            body='{"error":{"message":"missing","code":"model_not_found","type":"invalid_request_error"}}',
+        )
         return
     response = {
         "id": "resp_test",
@@ -116,6 +157,17 @@ def deepgram_handler_factory(stats: dict):
                 stats["audio_connections"] += 1
                 audio_connection = stats["audio_connections"]
                 stats["audio_messages"] += 1
+                if stats.get("empty_mode"):
+                    socket.send(
+                        json.dumps(
+                            {
+                                "type": "Results",
+                                "is_final": False,
+                                "channel": {"alternatives": [{"transcript": "", "words": []}]},
+                            }
+                        )
+                    )
+                    return
                 if audio_connection == 2:
                     send_reconnect_result(socket)
                 else:
@@ -123,7 +175,8 @@ def deepgram_handler_factory(stats: dict):
                     if audio_connection == 1:
                         socket.close(code=1011, reason="mock disconnect")
             if isinstance(message, str) and "CloseStream" in message:
-                send_stop_flush(socket)
+                if not stats.get("empty_mode"):
+                    send_stop_flush(socket)
                 socket.close()
 
         socket.on_message(on_message)
@@ -285,6 +338,19 @@ def save_keys(page: Page, results: Results) -> None:
     page.locator("#saveDeepgram").click()
     page.locator("#deepgramMsg").get_by_text("保存しました").wait_for()
     results.check("Deepgramキーを保存して末尾だけ表示", page.locator("#optDeepgram").input_value().endswith("1234"))
+    page.locator("#optGainMode").select_option("manual")
+    page.locator("#optGainDb").fill("24")
+    sensitivity = page.evaluate("JSON.parse(localStorage.getItem('rt.settings'))")
+    results.check(
+        "手動マイク感度を保存",
+        sensitivity["gainMode"] == "manual" and sensitivity["gainDb"] == 24,
+        str(sensitivity),
+    )
+    page.locator("#optGainMode").select_option("auto")
+    results.check(
+        "自動マイク感度を保存",
+        page.evaluate("JSON.parse(localStorage.getItem('rt.settings')).gainMode") == "auto",
+    )
     page.locator('#dlgSettings button[value="close"]').click()
 
 
@@ -342,6 +408,43 @@ def check_resampler(page: Page, results: Results) -> None:
             valid,
             json.dumps(measurement),
         )
+    gain = page.evaluate(
+        """async () => {
+          const { SpeechGainProcessor } = await import('./resampler.js');
+          const run = (amplitude, mode = 'auto', gainDb = 0) => {
+            const processor = new SpeechGainProcessor({ mode, gainDb });
+            const output = [];
+            for (let index = 0; index < 32000; index += 1) {
+              const speech = Math.sin(2 * Math.PI * 220 * index / 16000)
+                * (0.72 + 0.28 * Math.sin(2 * Math.PI * 3 * index / 16000));
+              output.push(processor.process(amplitude * speech));
+            }
+            const stable = output.slice(16000);
+            const rms = Math.sqrt(stable.reduce((sum, value) => sum + value * value, 0) / stable.length);
+            return { rms, dbfs: 20 * Math.log10(Math.max(rms, 1e-12)), peak: Math.max(...stable.map(Math.abs)) };
+          };
+          return {
+            quiet: run(Math.SQRT2 * 10 ** (-45 / 20)),
+            loud: run(1),
+            silence: run(0)
+          };
+        }"""
+    )
+    results.check(
+        "Worklet AGCが小音量を約-20 dBFSへ補正",
+        -23 <= gain["quiet"]["dbfs"] <= -17,
+        json.dumps(gain["quiet"]),
+    )
+    results.check(
+        "Worklet limiterがクリップを防ぐ",
+        gain["loud"]["peak"] <= 1,
+        json.dumps(gain["loud"]),
+    )
+    results.check(
+        "Worklet noise gateが無音を増幅しない",
+        gain["silence"]["peak"] == 0,
+        json.dumps(gain["silence"]),
+    )
 
 
 def mobile_geometry(page: Page) -> dict:
@@ -379,6 +482,208 @@ def mobile_geometry(page: Page) -> dict:
           };
         }"""
     )
+
+
+def install_text_stress(page: Page, zoom: int, orientation: str) -> None:
+    safe = {"top": 47, "right": 0, "bottom": 34, "left": 0}
+    if orientation == "landscape":
+        safe = {"top": 0, "right": 47, "bottom": 21, "left": 47}
+    page.evaluate(
+        """({ zoom, safe }) => {
+          document.documentElement.style.setProperty('--safe-top', `${safe.top}px`);
+          document.documentElement.style.setProperty('--safe-right', `${safe.right}px`);
+          document.documentElement.style.setProperty('--safe-bottom', `${safe.bottom}px`);
+          document.documentElement.style.setProperty('--safe-left', `${safe.left}px`);
+          const style = document.createElement('style');
+          style.id = 'text-stress';
+          style.textContent = `
+            html {
+              -webkit-text-size-adjust: ${zoom}% !important;
+              font-size: ${zoom}% !important;
+            }
+            * {
+              font-family: "MS Gothic", "Yu Gothic", monospace !important;
+              letter-spacing: .05em;
+            }
+          `;
+          document.head.append(style);
+        }""",
+        {"zoom": zoom, "safe": safe},
+    )
+
+
+def text_layout_audit(page: Page, scope_selector: str = "body") -> dict:
+    return page.evaluate(
+        """scopeSelector => {
+          const scope = document.querySelector(scopeSelector);
+          const rootStyle = getComputedStyle(document.documentElement);
+          const safe = {
+            top: parseFloat(rootStyle.getPropertyValue('--safe-top')) || 0,
+            right: parseFloat(rootStyle.getPropertyValue('--safe-right')) || 0,
+            bottom: parseFloat(rootStyle.getPropertyValue('--safe-bottom')) || 0,
+            left: parseFloat(rootStyle.getPropertyValue('--safe-left')) || 0
+          };
+          const viewport = {
+            left: safe.left,
+            top: safe.top,
+            right: visualViewport.width - safe.right,
+            bottom: visualViewport.height - safe.bottom
+          };
+          const shown = (element) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden'
+              && !element.hidden && rect.width > 0 && rect.height > 0;
+          };
+          const scrollSelector = '.scroller, .sheet-body, textarea, select, #viewerBody';
+          const overflow = [];
+          const elements = [scope, ...scope.querySelectorAll('*')];
+          for (const element of elements) {
+            if (!shown(element) || element.closest('dialog:not([open])')) continue;
+            const directText = [...element.childNodes]
+              .some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+            if (!directText || element.matches(scrollSelector)) continue;
+            if (element.scrollWidth > element.clientWidth + 1
+                || element.scrollHeight > element.clientHeight + 1) {
+              overflow.push(
+                `${element.tagName.toLowerCase()}#${element.id}.${element.className}`
+                + `[${element.clientWidth}/${element.scrollWidth},${element.clientHeight}/${element.scrollHeight}]`
+                + `:${element.textContent.trim().slice(0, 24)}`
+              );
+            }
+          }
+          const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+          const texts = [];
+          while (walker.nextNode()) {
+            const node = walker.currentNode;
+            if (!node.textContent.trim()) continue;
+            const parent = node.parentElement;
+            if (!parent || !shown(parent) || parent.closest('dialog:not([open])')) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const parentRect = parent.getBoundingClientRect();
+            const scrollParent = parent.closest(scrollSelector);
+            const scrollRect = scrollParent?.getBoundingClientRect();
+            for (const rect of range.getClientRects()) {
+              if (rect.width < 0.5 || rect.height < 0.5) continue;
+              if (scrollRect && (rect.top < scrollRect.top || rect.bottom > scrollRect.bottom)) continue;
+              if (rect.bottom <= viewport.top || rect.top >= viewport.bottom
+                  || rect.right <= viewport.left || rect.left >= viewport.right) continue;
+              const label = node.textContent.trim().slice(0, 30);
+              texts.push({
+                label,
+                parent,
+                rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+                parentRect: {
+                  left: parentRect.left,
+                  top: parentRect.top,
+                  right: parentRect.right,
+                  bottom: parentRect.bottom
+                }
+              });
+            }
+          }
+          const outside = [];
+          for (const text of texts) {
+            const rect = text.rect;
+            const parent = text.parentRect;
+            if (rect.left < parent.left - 1 || rect.right > parent.right + 1
+                || rect.top < parent.top - 1 || rect.bottom > parent.bottom + 1) {
+              outside.push(`${text.label} -> parent`);
+            }
+            if (rect.left < viewport.left - 1 || rect.right > viewport.right + 1
+                || rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1) {
+              outside.push(`${text.label} -> viewport`);
+            }
+          }
+          const overlaps = [];
+          for (let left = 0; left < texts.length; left += 1) {
+            for (let right = left + 1; right < texts.length; right += 1) {
+              const first = texts[left];
+              const second = texts[right];
+              if (first.parent === second.parent) continue;
+              if (first.parent.contains(second.parent) || second.parent.contains(first.parent)) continue;
+              const width = Math.min(first.rect.right, second.rect.right)
+                - Math.max(first.rect.left, second.rect.left);
+              const height = Math.min(first.rect.bottom, second.rect.bottom)
+                - Math.max(first.rect.top, second.rect.top);
+              if (width > 1 && height > 1) {
+                overlaps.push(`${first.label} / ${second.label}`);
+              }
+            }
+          }
+          return {
+            overflow: [...new Set(overflow)].slice(0, 12),
+            outside: [...new Set(outside)].slice(0, 12),
+            overlaps: [...new Set(overlaps)].slice(0, 12)
+          };
+        }""",
+        scope_selector,
+    )
+
+
+def add_long_mobile_rows(page: Page) -> None:
+    page.evaluate(
+        """() => {
+          document.querySelectorAll('#empty, #emptyWide').forEach((element) => { element.hidden = true; });
+          const values = [
+            'これは非常に長い日本語の認識結果で、幅の広い文字設定でも枠からはみ出さずに折り返される必要があります。',
+            'Supercalifragilisticexpialidocious/https://example.invalid/a/very/long/path/without/spaces',
+            '日本語English混在テキスト0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZを連続して表示します。'
+          ];
+          for (const id of ['paneJa', 'paneEn']) {
+            const pane = document.querySelector(`#${id}`);
+            pane.innerHTML = values.map((value) => `<div class="block text">${value}</div>`).join('');
+          }
+        }"""
+    )
+
+
+def check_text_stress_matrix(page: Page, results: Results) -> None:
+    devices = {
+        "iphone-se": ((375, 667), (667, 375)),
+        "iphone-13": ((390, 844), (844, 390)),
+        "iphone-15-pro-max": ((430, 932), (932, 430)),
+    }
+    for device, orientations in devices.items():
+        for orientation, (width, height) in zip(("portrait", "landscape"), orientations):
+            for theme in ("light", "dark"):
+                for zoom in (100, 130, 160):
+                    page.set_viewport_size({"width": width, "height": height})
+                    page.evaluate(
+                        """theme => {
+                          const settings = JSON.parse(localStorage.getItem('rt.settings') || '{}');
+                          settings.theme = theme;
+                          localStorage.setItem('rt.settings', JSON.stringify(settings));
+                        }""",
+                        theme,
+                    )
+                    page.reload()
+                    page.locator("#status").get_by_text("待機中").wait_for()
+                    install_text_stress(page, zoom, orientation)
+                    label = f"{device} {orientation} {theme} {zoom}%"
+
+                    audits = [("通常画面", text_layout_audit(page))]
+                    page.locator("#btnSettings").click()
+                    audits.append(("設定", text_layout_audit(page, "#dlgSettings")))
+                    page.locator('#dlgSettings button[value="close"]').click()
+                    page.locator("#btnHistory").click()
+                    audits.append(("履歴", text_layout_audit(page, "#dlgHistory")))
+                    page.locator('#dlgHistory [data-close]').click()
+                    add_long_mobile_rows(page)
+                    audits.append(("長文行", text_layout_audit(page)))
+
+                    for state_name, audit in audits:
+                        valid = not audit["overflow"] and not audit["outside"] and not audit["overlaps"]
+                        results.check(
+                            f"{label}: {state_name}の文字が枠内",
+                            valid,
+                            json.dumps(audit, ensure_ascii=False),
+                        )
+
+                    if device == "iphone-se" and orientation == "landscape" and zoom == 160:
+                        screenshot = OUT / f"stress-se-landscape-160-{theme}.png"
+                        page.screenshot(path=str(screenshot), full_page=True)
 
 
 def check_mobile_matrix(page: Page, results: Results) -> None:
@@ -516,13 +821,52 @@ def full_session(page: Page, results: Results, browser_name: str, stats: dict) -
     page.evaluate("window.__alt.injectForTest('quota-trigger','en')")
     page.locator("#rows").get_by_text("翻訳できませんでした").wait_for(timeout=18000)
     results.check("OpenAI 429で区間を失敗表示", "翻訳できませんでした" in page.locator("#rows").inner_text())
-    results.check("OpenAI 429の説明バナー", "利用上限" in page.locator("#banner").inner_text())
+    results.check("OpenAI残高不足を区別", "残高がありません" in page.locator("#banner").inner_text())
+    results.check("OpenAI残高不足は再試行しない", stats.get("quota_requests") == 1, str(stats))
+
+    page.evaluate("window.__alt.injectForTest('rate-trigger','en')")
+    page.wait_for_function(
+        "document.querySelector('#banner').textContent.includes('混み合っています')",
+        timeout=5000,
+    )
+    results.check("OpenAI rate limitの再試行を表示", "再試行" in page.locator("#banner").inner_text())
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'rate-trigger' && s.status === 'ok')",
+        timeout=10000,
+    )
+    results.check("OpenAI rate limitを自動再試行", stats.get("rate_requests") == 3, str(stats))
+
+    page.evaluate("window.__alt.injectForTest('model-trigger','en')")
+    page.wait_for_function(
+        "window.__alt.state.segments.some(s => s.raw === 'model-trigger' && s.status === 'error')",
+        timeout=10000,
+    )
+    banner = page.locator("#banner").inner_text()
+    results.check("OpenAI model_not_foundにモデル名を表示", "gpt-6-luna" in banner, banner)
+    results.check("OpenAI model_not_foundで別モデルを案内", "gpt-6.2-sol" in banner, banner)
 
     page.keyboard.press("Space")
     page.locator("#status").get_by_text("停止しました").wait_for(timeout=15000)
     results.check("スペースキーで停止", page.locator("#btnStart").get_attribute("aria-pressed") == "false")
     if browser_name == "Chromium":
         results.check("停止時に最後の語をflush", "Last words" in page.locator("#rows").inner_text())
+
+
+def audio_without_transcript(page: Page, results: Results, stats: dict) -> None:
+    stats["empty_mode"] = True
+    page.locator("#btnStart").click()
+    page.wait_for_function("window.__alt.state.metrics.deepgramMessages > 0", timeout=10000)
+    page.evaluate("window.__alt.audibleWithoutTextForTest()")
+    banner = page.locator("#banner").inner_text()
+    results.check("音声あり・空認識で言語設定バナー", "話す言葉の設定" in banner, banner)
+    results.check("空のDeepgram応答を受信", page.evaluate("window.__alt.state.metrics.deepgramMessages > 0"))
+    page.locator("#btnStart").click()
+    page.locator("#status").get_by_text("停止しました").wait_for(timeout=12000)
+    stats["empty_mode"] = False
+    stats["connections"] = 0
+    stats["audio_connections"] = 0
+    stats["audio_messages"] = 0
+    page.evaluate("window.__alt.state.metrics.reconnects = 0")
 
 
 def history_and_exports(page: Page, results: Results) -> None:
@@ -580,7 +924,7 @@ def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) 
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda message: console.append(message.text))
     install_rejected_deepgram_mock(page)
-    page.route("https://api.openai.com/**", openai_route)
+    page.route("https://api.openai.com/**", openai_route_factory(stats))
     page.route_web_socket("wss://api.deepgram.com/**", deepgram_handler_factory(stats))
     page.goto(BASE)
     page.locator("#status").get_by_text("待機中").wait_for()
@@ -595,9 +939,12 @@ def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) 
         page.locator('#dlgSettings button[value="close"]').click()
         check_mobile_matrix(page, results)
         check_ios_visual_viewport(page, results)
+        check_text_stress_matrix(page, results)
     else:
         save_keys(page, results)
     if full:
+        if name == "Chromium":
+            audio_without_transcript(page, results, stats)
         full_session(page, results, name, stats)
         history_and_exports(page, results)
 
