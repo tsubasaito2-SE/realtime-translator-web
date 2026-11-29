@@ -16,7 +16,7 @@ const $$ = (selector) => [...document.querySelectorAll(selector)];
 const SETTINGS_KEY = "rt.settings";
 
 const DEFAULTS = {
-  lang: "en",
+  lang: "auto",
   source: "mic",
   model: "gpt-6-luna",
   theme: "system",
@@ -26,7 +26,7 @@ const DEFAULTS = {
   glossary: "",
   mic: "",
   noise: false,
-  echo: false,
+  echo: true,
   agc: true,
 };
 
@@ -47,6 +47,12 @@ const state = {
     translation: [],
     reconnects: 0,
     resentSamples: 0,
+    inputRms: 0,
+    inputPeak: 0,
+    framesPerSecond: 0,
+    contextRate: 0,
+    contextState: "—",
+    trackSettings: {},
   },
 };
 
@@ -344,9 +350,12 @@ async function start() {
       echoCancellation: state.settings.echo,
       autoGainControl: state.settings.agc,
       onFrame: (pcm) => state.deepgram.send(pcm),
-      onLevel: (_, peak) => {
+      onLevel: (rms, peak) => {
         $("#level").style.width = `${Math.min(100, peak * 180)}%`;
+        state.metrics.inputRms = rms;
+        state.metrics.inputPeak = peak;
       },
+      onInfo: updateAudioInfo,
       onTrouble: (_, message) => addGap(message),
     });
     await state.capture.start();
@@ -467,7 +476,105 @@ function updateDiagnostics() {
     `翻訳: ${average(state.metrics.translation)}`,
     `再接続: ${state.metrics.reconnects}`,
     `再送: ${state.metrics.resentSamples} samples`,
+    `入力: RMS ${state.metrics.inputRms.toFixed(4)}, peak ${state.metrics.inputPeak.toFixed(4)}`,
+    `送信: ${state.metrics.framesPerSecond} frames/s（正常値 10）`,
+    `AudioContext: ${state.metrics.contextRate || "—"} Hz (${state.metrics.contextState})`,
+    `トラック: ${formatTrackSettings(state.metrics.trackSettings)}`,
   ].join("\n");
+}
+
+function updateAudioInfo(info) {
+  Object.assign(state.metrics, info);
+  updateDiagnostics();
+}
+
+function formatTrackSettings(settings = {}) {
+  const rate = settings.sampleRate ? `${settings.sampleRate} Hz` : "rate不明";
+  const channels = settings.channelCount ? `${settings.channelCount} ch` : "ch不明";
+  return `${rate}, ${channels}, AGC ${settings.autoGainControl ?? "不明"}`;
+}
+
+function pcmWave(chunks) {
+  const samples = chunks.reduce((total, chunk) => total + chunk.length, 0);
+  const buffer = new ArrayBuffer(44 + samples * 2);
+  const view = new DataView(buffer);
+  const text = (offset, value) => {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  text(0, "RIFF");
+  view.setUint32(4, 36 + samples * 2, true);
+  text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  text(36, "data");
+  view.setUint32(40, samples * 2, true);
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (const sample of chunk) {
+      view.setInt16(offset, sample, true);
+      offset += 2;
+    }
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+async function runMicTest() {
+  if (state.recording) {
+    toast("録音中はマイクテストを開始できません");
+    return;
+  }
+  const button = $("#btnMicTest");
+  const status = $("#micTestStatus");
+  const meter = $("#micTestLevel");
+  const playback = $("#micTestPlayback");
+  const chunks = [];
+  let info = {};
+  button.disabled = true;
+  status.textContent = "録音しています… 5秒間話してください";
+  const capture = new AudioCapture({
+    source: "mic",
+    deviceId: state.settings.mic,
+    noiseSuppression: state.settings.noise,
+    echoCancellation: state.settings.echo,
+    autoGainControl: state.settings.agc,
+    onFrame: (pcm) => chunks.push(new Int16Array(pcm)),
+    onLevel: (rms, peak) => {
+      meter.value = peak;
+      info = { ...info, rms, peak };
+    },
+    onInfo: (value) => {
+      info = { ...info, ...value };
+    },
+    onTrouble: (_, message) => {
+      status.textContent = message;
+    },
+  });
+  try {
+    await capture.start();
+    await new Promise((resolve) => window.setTimeout(resolve, 5000));
+    await capture.stop();
+    if (playback.src) {
+      URL.revokeObjectURL(playback.src);
+    }
+    playback.src = URL.createObjectURL(pcmWave(chunks));
+    playback.hidden = false;
+    const track = formatTrackSettings(info.trackSettings);
+    status.textContent =
+      `完了: peak ${(info.peak || 0).toFixed(4)}, RMS ${(info.rms || 0).toFixed(4)}, `
+      + `Context ${info.contextRate || "不明"} Hz, ${track}`;
+  } catch (error) {
+    await capture.stop();
+    status.textContent = error.message || "マイクテストを開始できませんでした";
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function openHistory() {
@@ -575,6 +682,7 @@ function bindControls() {
     updateSetting("echo", event.target.checked);
   $("#optAgc").onchange = (event) => updateSetting("agc", event.target.checked);
   $("#optMic").onchange = (event) => updateSetting("mic", event.target.value);
+  $("#btnMicTest").onclick = runMicTest;
   $("#saveGlossary").onclick = () => {
     state.settings.glossary = $("#glossary").value;
     saveSettings();
@@ -631,6 +739,7 @@ function init() {
     });
   }
   applySettings();
+  syncViewportHeight();
   setStatus("待機中");
   document.addEventListener("keydown", (event) => {
     if (
@@ -644,6 +753,9 @@ function init() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.recording) state.capture?.resume();
   });
+  window.visualViewport?.addEventListener("resize", syncViewportHeight);
+  window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+  window.addEventListener("resize", syncViewportHeight);
   window.addEventListener("beforeunload", (event) => {
     if (!state.recording) return;
     event.preventDefault();
@@ -652,6 +764,11 @@ function init() {
   if ("serviceWorker" in navigator && window.isSecureContext) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
+}
+
+function syncViewportHeight() {
+  const height = window.visualViewport?.height || window.innerHeight;
+  document.documentElement.style.setProperty("--visual-height", `${height}px`);
 }
 
 window.__alt = {

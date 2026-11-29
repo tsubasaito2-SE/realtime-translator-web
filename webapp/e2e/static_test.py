@@ -304,6 +304,46 @@ def check_layout(page: Page, results: Results, mobile: bool) -> None:
         results.check("デスクトップでは上下ペインを非表示", not page.locator('.pane[data-col="ja"]').is_visible())
 
 
+def check_resampler(page: Page, results: Results) -> None:
+    measurements = page.evaluate(
+        """async () => {
+          const { StreamingResampler } = await import('./resampler.js');
+          const inspect = (rate) => {
+            const converter = new StreamingResampler(rate);
+            const output = [];
+            for (let offset = 0; offset < rate; offset += 128) {
+              const size = Math.min(128, rate - offset);
+              const input = new Float32Array(size);
+              for (let index = 0; index < size; index += 1) {
+                input[index] = 0.5 * Math.sin(2 * Math.PI * 1000 * (offset + index) / rate);
+              }
+              output.push(...converter.process(input));
+            }
+            const stable = output.slice(1600);
+            let crossings = 0;
+            for (let index = 1; index < stable.length; index += 1) {
+              if (stable[index - 1] <= 0 && stable[index] > 0) crossings += 1;
+            }
+            const frequency = crossings / (stable.length / 16000);
+            const peak = Math.max(...stable.map(Math.abs));
+            return { rate, count: output.length, frequency, peak };
+          };
+          return [inspect(44100), inspect(48000)];
+        }"""
+    )
+    for measurement in measurements:
+        valid = (
+            15995 <= measurement["count"] <= 16005
+            and 990 <= measurement["frequency"] <= 1010
+            and 0.40 <= measurement["peak"] <= 0.55
+        )
+        results.check(
+            f'{measurement["rate"]} Hzから16 kHzへ正しく変換',
+            valid,
+            json.dumps(measurement),
+        )
+
+
 def mobile_geometry(page: Page) -> dict:
     return page.evaluate(
         """() => {
@@ -375,6 +415,51 @@ def check_mobile_matrix(page: Page, results: Results) -> None:
                 results.check(f"{label}: 横スクロールがない", geometry["noOverflow"])
                 screenshot = OUT / f"{device}-{orientation}-{theme}.png"
                 page.screenshot(path=str(screenshot), full_page=True)
+
+
+def check_ios_visual_viewport(page: Page, results: Results) -> None:
+    page.set_viewport_size({"width": 390, "height": 690})
+    page.reload()
+    page.locator("#status").get_by_text("待機中").wait_for()
+    page.evaluate(
+        """() => {
+          document.documentElement.style.setProperty('--safe-top', '47px');
+          document.documentElement.style.setProperty('--safe-right', '8px');
+          document.documentElement.style.setProperty('--safe-bottom', '34px');
+          document.documentElement.style.setProperty('--safe-left', '8px');
+        }"""
+    )
+    geometry = page.evaluate(
+        """() => {
+          const start = document.querySelector('#btnStart').getBoundingClientRect();
+          const safeBottom = parseFloat(getComputedStyle(document.documentElement)
+            .getPropertyValue('--safe-bottom'));
+          return {
+            top: start.top,
+            bottom: start.bottom,
+            visualBottom: visualViewport.height - safeBottom,
+            bodyHeight: document.body.getBoundingClientRect().height,
+            visualHeight: visualViewport.height
+          };
+        }"""
+    )
+    results.check(
+        "動的ツールバー時も開始ボタンがsafe areaより上",
+        geometry["top"] >= 0 and geometry["bottom"] <= geometry["visualBottom"] + 1,
+        json.dumps(geometry),
+    )
+    page.locator("#btnSettings").click()
+    font_size = page.locator("#optOpenAI").evaluate("e => parseFloat(getComputedStyle(e).fontSize)")
+    before = page.evaluate("({width: innerWidth, scale: visualViewport.scale})")
+    page.locator("#optOpenAI").focus()
+    after = page.evaluate("({width: innerWidth, scale: visualViewport.scale})")
+    results.check("キー入力は16px以上", font_size >= 16, str(font_size))
+    results.check("キー入力フォーカスでページ倍率が変わらない", before == after, f"{before} -> {after}")
+    close_visible = page.locator('#dlgSettings button[value="close"]').is_visible()
+    results.check("設定ダイアログの閉じるボタンへ到達できる", close_visible)
+    page.locator('#dlgSettings button[value="close"]').click()
+    screenshot = OUT / "iphone-13-toolbar-safe-area.png"
+    page.screenshot(path=str(screenshot), full_page=True)
 
 
 def check_missing_key_banners(page: Page, results: Results) -> None:
@@ -501,6 +586,7 @@ def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) 
     page.locator("#status").get_by_text("待機中").wait_for()
 
     check_layout(page, results, mobile)
+    check_resampler(page, results)
     check_missing_key_banners(page, results)
     if mobile:
         page.locator("#btnSettings").click()
@@ -508,6 +594,7 @@ def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) 
         results.check("iPhoneでキー入力欄を表示", page.locator("#optOpenAI").is_visible())
         page.locator('#dlgSettings button[value="close"]').click()
         check_mobile_matrix(page, results)
+        check_ios_visual_viewport(page, results)
     else:
         save_keys(page, results)
     if full:

@@ -7,6 +7,9 @@ export class AudioCapture {
     this.node = null;
     this.watchdog = 0;
     this.lastFrameAt = 0;
+    this.framesThisSecond = 0;
+    this.silentSince = 0;
+    this.silenceWarned = false;
   }
 
   static canShareAudio() {
@@ -23,8 +26,24 @@ export class AudioCapture {
 
   async start() {
     // iPhone Safari のため、開始クリックから直接 AudioContext を作る。
+    try {
+      if (navigator.audioSession && "type" in navigator.audioSession) {
+        navigator.audioSession.type = "play-and-record";
+      }
+    } catch {
+      // 古いSafariではAudio Sessionの変更が拒否されることがある。
+    }
     this.context = new AudioContext({ latencyHint: "interactive" });
     await this.context.resume();
+    this.context.addEventListener("statechange", () => {
+      this.options.onInfo?.({ contextState: this.context?.state });
+      if (this.context?.state === "interrupted") {
+        this.options.onTrouble?.(
+          "warn",
+          "iPhoneの音声入力が中断されました。画面を開いたまま再開してください",
+        );
+      }
+    });
     if (this.options.source === "mic" || this.options.source === "both") {
       this.streams.push(await this.openMicrophone());
     }
@@ -38,8 +57,10 @@ export class AudioCapture {
     });
     this.node.port.onmessage = (event) => {
       this.lastFrameAt = performance.now();
+      this.framesThisSecond += 1;
       this.options.onFrame(event.data.pcm);
       this.options.onLevel?.(event.data.rms, event.data.peak);
+      this.watchSilence(event.data.rms);
     };
 
     const mute = this.context.createGain();
@@ -47,6 +68,14 @@ export class AudioCapture {
     this.node.connect(mute);
     mute.connect(this.context.destination);
     for (const stream of this.streams) this.connectStream(stream);
+
+    const trackSettings =
+      this.streams[0]?.getAudioTracks()[0]?.getSettings?.() || {};
+    this.options.onInfo?.({
+      contextRate: this.context.sampleRate,
+      contextState: this.context.state,
+      trackSettings,
+    });
 
     this.lastFrameAt = performance.now();
     this.watchdog = window.setInterval(() => {
@@ -57,12 +86,34 @@ export class AudioCapture {
       );
       this.lastFrameAt = performance.now();
     }, 1000);
+    this.frameTimer = window.setInterval(() => {
+      this.options.onInfo?.({ framesPerSecond: this.framesThisSecond });
+      this.framesThisSecond = 0;
+    }, 1000);
     return this.streams;
+  }
+
+  watchSilence(rms) {
+    const now = performance.now();
+    if (rms >= 0.003) {
+      this.silentSince = 0;
+      this.silenceWarned = false;
+      return;
+    }
+    this.silentSince ||= now;
+    if (!this.silenceWarned && now - this.silentSince >= 5000) {
+      this.silenceWarned = true;
+      this.options.onTrouble?.(
+        "warn",
+        "マイク音量がほぼ無音です。マイク設定と話す言葉を確認してください",
+      );
+    }
   }
 
   async openMicrophone() {
     const audio = {
       channelCount: { ideal: 1 },
+      sampleRate: { ideal: 48000 },
       noiseSuppression: this.options.noiseSuppression,
       echoCancellation: this.options.echoCancellation,
       autoGainControl: this.options.autoGainControl,
@@ -120,11 +171,14 @@ export class AudioCapture {
   }
 
   async resume() {
-    if (this.context?.state === "suspended") await this.context.resume();
+    if (["suspended", "interrupted"].includes(this.context?.state)) {
+      await this.context.resume();
+    }
   }
 
   async stop() {
     clearInterval(this.watchdog);
+    clearInterval(this.frameTimer);
     try {
       this.node?.port.close();
       this.node?.disconnect();

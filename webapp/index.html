@@ -153,6 +153,14 @@
           ><label class="check"
             ><input id="optAgc" type="checkbox" />音量を自動で整える</label
           >
+          <div class="mic-test">
+            <button type="button" id="btnMicTest">マイクテスト（5秒）</button>
+            <p id="micTestStatus" class="hint" role="status">
+              Deepgramへ送るものと同じ16 kHz音声を確認できます。
+            </p>
+            <meter id="micTestLevel" min="0" max="1" value="0"></meter>
+            <audio id="micTestPlayback" controls hidden></audio>
+          </div>
         </fieldset>
         <fieldset>
           <legend>表示と履歴</legend>

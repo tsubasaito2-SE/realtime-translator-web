@@ -1,10 +1,11 @@
-const CACHE = "translator-shell-v1";
+const CACHE = "translator-shell-v2";
 const SHELL = [
   "./",
   "./index.html",
   "./app.js",
   "./styles.css",
   "./worklet.js",
+  "./resampler.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
