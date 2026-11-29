@@ -12,6 +12,7 @@ from pathlib import Path
 from playwright.sync_api import BrowserType, Page, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "e2e" / "out"
 PORT = 8765
 BASE = f"http://127.0.0.1:{PORT}"
 WAV = ROOT / "e2e" / "fixtures" / "silence.wav"
@@ -303,6 +304,79 @@ def check_layout(page: Page, results: Results, mobile: bool) -> None:
         results.check("デスクトップでは上下ペインを非表示", not page.locator('.pane[data-col="ja"]').is_visible())
 
 
+def mobile_geometry(page: Page) -> dict:
+    return page.evaluate(
+        """() => {
+          const visible = (element) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+          };
+          const elements = [...document.querySelectorAll(
+            '.pane-head > span, .pane-head button, #empty p, .langbar button, #dstName, #btnStart'
+          )].filter(visible);
+          const overlaps = [];
+          for (let left = 0; left < elements.length; left += 1) {
+            for (let right = left + 1; right < elements.length; right += 1) {
+              const a = elements[left].getBoundingClientRect();
+              const b = elements[right].getBoundingClientRect();
+              const width = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (width > 1 && height > 1) {
+                overlaps.push(`${elements[left].textContent.trim()} / ${elements[right].textContent.trim()}`);
+              }
+            }
+          }
+          const panes = [...document.querySelectorAll('.pane')].map((element) => element.getBoundingClientRect().height);
+          const sourceGroup = document.querySelector('.selectors');
+          const start = document.querySelector('#btnStart').getBoundingClientRect();
+          return {
+            overlaps,
+            panes,
+            sourceHidden: !visible(sourceGroup),
+            startVisible: start.top >= 0 && start.bottom <= innerHeight,
+            noOverflow: document.documentElement.scrollWidth <= innerWidth,
+          };
+        }"""
+    )
+
+
+def check_mobile_matrix(page: Page, results: Results) -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    devices = {
+        "iphone-se": ((375, 667), (667, 375)),
+        "iphone-13": ((390, 844), (844, 390)),
+        "iphone-15-pro-max": ((430, 932), (932, 430)),
+    }
+    for device, orientations in devices.items():
+        for orientation, (width, height) in zip(("portrait", "landscape"), orientations):
+            page.set_viewport_size({"width": width, "height": height})
+            for theme in ("light", "dark"):
+                page.evaluate(
+                    """theme => {
+                      const settings = JSON.parse(localStorage.getItem('rt.settings') || '{}');
+                      settings.theme = theme;
+                      localStorage.setItem('rt.settings', JSON.stringify(settings));
+                    }""",
+                    theme,
+                )
+                page.reload()
+                page.locator("#status").get_by_text("待機中").wait_for()
+                geometry = mobile_geometry(page)
+                label = f"{device} {orientation} {theme}"
+                results.check(f"{label}: テキストが重ならない", not geometry["overlaps"], str(geometry["overlaps"]))
+                results.check(
+                    f"{label}: 各ペインが画面の25%以上",
+                    all(height_value >= page.viewport_size["height"] * 0.25 for height_value in geometry["panes"]),
+                    str(geometry["panes"]),
+                )
+                results.check(f"{label}: 空の音声選択枠がない", geometry["sourceHidden"])
+                results.check(f"{label}: 開始ボタンがスクロールなしで見える", geometry["startVisible"])
+                results.check(f"{label}: 横スクロールがない", geometry["noOverflow"])
+                screenshot = OUT / f"{device}-{orientation}-{theme}.png"
+                page.screenshot(path=str(screenshot), full_page=True)
+
+
 def check_missing_key_banners(page: Page, results: Results) -> None:
     page.evaluate("localStorage.removeItem('rt.deepgram'); localStorage.removeItem('rt.openai')")
     page.reload()
@@ -310,7 +384,21 @@ def check_missing_key_banners(page: Page, results: Results) -> None:
     results.check("Deepgramキーなしで設定バナー", "Deepgram" in page.locator("#banner").inner_text())
     page.locator("#banner").click()
     page.wait_for_timeout(100)
-    results.check("バナーからDeepgram欄へ移動", page.locator("#optDeepgram").evaluate("e => document.activeElement === e"))
+    focus_state = page.locator("#optDeepgram").evaluate(
+        """input => ({
+          focused: document.activeElement === input,
+          activeId: document.activeElement?.id || "",
+          dialogOpen: input.closest("dialog")?.open || false,
+          inputVisible: input.getClientRects().length > 0,
+          inputTop: Math.round(input.getBoundingClientRect().top),
+          viewportHeight: window.innerHeight
+        })"""
+    )
+    results.check(
+        "バナーからDeepgram欄へ移動",
+        focus_state["focused"],
+        json.dumps(focus_state, ensure_ascii=False),
+    )
     page.locator('#dlgSettings button[value="close"]').click()
 
 
@@ -419,6 +507,7 @@ def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) 
         results.check("iPhoneで設定ダイアログを表示", page.locator("#dlgSettings").is_visible())
         results.check("iPhoneでキー入力欄を表示", page.locator("#optOpenAI").is_visible())
         page.locator('#dlgSettings button[value="close"]').click()
+        check_mobile_matrix(page, results)
     else:
         save_keys(page, results)
     if full:

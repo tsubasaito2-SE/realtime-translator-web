@@ -427,10 +427,19 @@ function deleteApiKey(kind) {
 
 async function openSettings(field) {
   const dialog = $("#dlgSettings");
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+
+  if (field) {
+    const input = $(field);
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: "center", inline: "nearest" });
+  }
+
+  updateDiagnostics();
   await fillMicrophones();
   updateDiagnostics();
-  if (field) window.setTimeout(() => $(field).focus(), 0);
 }
 
 async function fillMicrophones() {
