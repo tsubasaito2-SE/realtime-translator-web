@@ -1,0 +1,465 @@
+"""静的版リアルタイム翻訳のブラウザーE2E。実APIは呼ばない。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+
+from playwright.sync_api import BrowserType, Page, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+PORT = 8765
+BASE = f"http://127.0.0.1:{PORT}"
+WAV = ROOT / "e2e" / "fixtures" / "silence.wav"
+OPENAI_KEY = "sk-test-openai-ABCD"
+DEEPGRAM_KEY = "dg-test-1234"
+BAD_OPENAI = "sk-rejected-WXYZ"
+BAD_DEEPGRAM = "dg-rejected-9876"
+
+
+def ensure_wav() -> None:
+    WAV.parent.mkdir(parents=True, exist_ok=True)
+    if WAV.exists():
+        return
+    with wave.open(str(WAV), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(b"\0\0" * 16000)
+
+
+class Results:
+    def __init__(self, browser: str) -> None:
+        self.browser = browser
+        self.passed = 0
+        self.failed = 0
+        self.names: list[str] = []
+
+    def check(self, name: str, condition: bool, detail: str = "") -> None:
+        self.names.append(name)
+        if condition:
+            self.passed += 1
+            print(f"PASS {self.browser}: {name}")
+        else:
+            self.failed += 1
+            print(f"FAIL {self.browser}: {name} — {detail}")
+
+
+def openai_route(route) -> None:
+    cors = {
+        "Access-Control-Allow-Origin": BASE,
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    }
+    if route.request.method == "OPTIONS":
+        route.fulfill(status=204, headers=cors)
+        return
+    authorization = route.request.headers.get("authorization", "")
+    if BAD_OPENAI in authorization:
+        route.fulfill(status=401, headers=cors, content_type="application/json", body='{"error":{"message":"invalid"}}')
+        return
+    if route.request.url.endswith("/models"):
+        route.fulfill(status=200, headers=cors, content_type="application/json", body='{"object":"list","data":[]}')
+        return
+    body = route.request.post_data or ""
+    if "quota-trigger" in body:
+        route.fulfill(status=429, headers=cors, content_type="application/json", body='{"error":{"message":"quota"}}')
+        return
+    response = {
+        "id": "resp_test",
+        "object": "response",
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "message_test",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": json.dumps(
+                            {
+                                "lang": "en",
+                                "corrected": "Corrected hello.",
+                                "translation": "修正後のこんにちは。",
+                                "confidence": 0.93,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        "annotations": [],
+                    }
+                ],
+            }
+        ],
+    }
+    route.fulfill(status=200, headers=cors, content_type="application/json", body=json.dumps(response, ensure_ascii=False))
+
+
+def deepgram_handler_factory(stats: dict):
+    def handler(socket) -> None:
+        stats["connections"] += 1
+        sent = False
+        audio_connection = 0
+
+        def on_message(message) -> None:
+            nonlocal sent, audio_connection
+            is_audio = isinstance(message, bytes)
+            is_keepalive = isinstance(message, str) and "KeepAlive" in message
+            if (is_audio or is_keepalive) and not sent:
+                sent = True
+                stats["audio_connections"] += 1
+                audio_connection = stats["audio_connections"]
+                stats["audio_messages"] += 1
+                if audio_connection == 2:
+                    send_reconnect_result(socket)
+                else:
+                    send_initial_results(socket)
+                    if audio_connection == 1:
+                        socket.close(code=1011, reason="mock disconnect")
+            if isinstance(message, str) and "CloseStream" in message:
+                send_stop_flush(socket)
+                socket.close()
+
+        socket.on_message(on_message)
+
+    return handler
+
+
+def send_initial_results(socket) -> None:
+    socket.send(
+        json.dumps(
+            {
+                "type": "Results",
+                "is_final": False,
+                "channel": {
+                    "alternatives": [
+                        {"transcript": "Hel", "words": [{"word": "Hel", "start": 0, "end": 0.2, "language": "en"}]}
+                    ]
+                },
+            }
+        )
+    )
+    socket.send(
+        json.dumps(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "start": 0,
+                "duration": 1,
+                "channel": {
+                    "alternatives": [
+                        {
+                            "transcript": "Hullo.",
+                            "words": [
+                                {
+                                    "word": "Hullo.",
+                                    "punctuated_word": "Hullo.",
+                                    "start": 0,
+                                    "end": 1,
+                                    "confidence": 0.55,
+                                    "language": "en",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+
+def send_reconnect_result(socket) -> None:
+    socket.send(
+        json.dumps(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "start": 1,
+                "duration": 1,
+                "channel": {
+                    "alternatives": [
+                        {
+                            "transcript": "Second.",
+                            "words": [
+                                {
+                                    "word": "Second.",
+                                    "punctuated_word": "Second.",
+                                    "start": 1,
+                                    "end": 2,
+                                    "confidence": 0.99,
+                                    "language": "en",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+
+def send_stop_flush(socket) -> None:
+    socket.send(
+        json.dumps(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": False,
+                "start": 2,
+                "duration": 0.5,
+                "channel": {
+                    "alternatives": [
+                        {
+                            "transcript": "Last words",
+                            "words": [
+                                {
+                                    "word": "Last words",
+                                    "start": 2,
+                                    "end": 2.5,
+                                    "confidence": 0.99,
+                                    "language": "en",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    socket.send('{"type":"UtteranceEnd","last_word_end":2.5}')
+
+
+def install_rejected_deepgram_mock(page: Page) -> None:
+    page.add_init_script(f"window.__rejectedDeepgramKeys = [{json.dumps(BAD_DEEPGRAM)}]")
+    page.add_init_script(
+        f"""
+        (() => {{
+          const NativeWebSocket = window.WebSocket;
+          window.WebSocket = function(url, protocols) {{
+            if (Array.isArray(protocols) && protocols.includes({json.dumps(BAD_DEEPGRAM)})) {{
+              const fake = new EventTarget();
+              fake.readyState = 3;
+              fake.close = () => {{}};
+              fake.send = () => {{}};
+              setTimeout(() => fake.dispatchEvent(new Event('error')), 0);
+              Object.defineProperties(fake, {{
+                onerror: {{ set(fn) {{ fake.addEventListener('error', fn); }} }},
+                onopen: {{ set(fn) {{ fake.addEventListener('open', fn); }} }},
+              }});
+              return fake;
+            }}
+            return new NativeWebSocket(url, protocols);
+          }};
+          window.WebSocket.OPEN = NativeWebSocket.OPEN;
+        }})();
+        """
+    )
+
+
+def save_keys(page: Page, results: Results) -> None:
+    page.locator("#btnSettings").click()
+    page.locator("#optOpenAI").fill(BAD_OPENAI)
+    page.locator("#saveOpenAI").click()
+    page.locator("#openaiMsg").get_by_text("正しくありません").wait_for()
+    results.check("OpenAIの拒否キーを保存しない", page.locator("#optOpenAI").input_value() == BAD_OPENAI)
+
+    page.locator("#optOpenAI").fill(OPENAI_KEY)
+    page.locator("#saveOpenAI").click()
+    page.locator("#openaiMsg").get_by_text("保存しました").wait_for()
+    results.check("OpenAIキーを保存して末尾だけ表示", page.locator("#optOpenAI").input_value().endswith("ABCD"))
+
+    page.locator("#optDeepgram").fill(BAD_DEEPGRAM)
+    page.locator("#saveDeepgram").click()
+    page.locator("#deepgramMsg").get_by_text("受け付けませんでした").wait_for()
+    results.check("Deepgramの拒否キーを保存しない", page.locator("#optDeepgram").input_value() == BAD_DEEPGRAM)
+
+    page.locator("#optDeepgram").fill(DEEPGRAM_KEY)
+    page.locator("#saveDeepgram").click()
+    page.locator("#deepgramMsg").get_by_text("保存しました").wait_for()
+    results.check("Deepgramキーを保存して末尾だけ表示", page.locator("#optDeepgram").input_value().endswith("1234"))
+    page.locator('#dlgSettings button[value="close"]').click()
+
+
+def check_layout(page: Page, results: Results, mobile: bool) -> None:
+    no_overflow = page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    results.check("横スクロールがない", no_overflow)
+    start = page.locator("#btnStart").bounding_box()
+    results.check("開始ボタンへ到達できる", bool(start and start["height"] >= 56), str(start))
+    if mobile:
+        results.check("iPhoneでは上下ペインを表示", page.locator('.pane[data-col="ja"]').is_visible())
+        results.check("iPhoneでは左右行を非表示", not page.locator("#rows").is_visible())
+        results.check("iPhoneではPC音声選択を隠す", not page.locator('[data-source="pc"]').is_visible())
+        results.check("iPhoneでは両方選択を隠す", not page.locator('[data-source="both"]').is_visible())
+    else:
+        rows_display = page.locator("#rows").evaluate("e => getComputedStyle(e).display")
+        results.check("デスクトップでは左右行を表示", rows_display != "none", rows_display)
+        results.check("デスクトップでは上下ペインを非表示", not page.locator('.pane[data-col="ja"]').is_visible())
+
+
+def check_missing_key_banners(page: Page, results: Results) -> None:
+    page.evaluate("localStorage.removeItem('rt.deepgram'); localStorage.removeItem('rt.openai')")
+    page.reload()
+    page.locator("#btnStart").click()
+    results.check("Deepgramキーなしで設定バナー", "Deepgram" in page.locator("#banner").inner_text())
+    page.locator("#banner").click()
+    page.wait_for_timeout(100)
+    results.check("バナーからDeepgram欄へ移動", page.locator("#optDeepgram").evaluate("e => document.activeElement === e"))
+    page.locator('#dlgSettings button[value="close"]').click()
+
+
+def full_session(page: Page, results: Results, browser_name: str, stats: dict) -> None:
+    page.locator('[data-lang="ja"]').click()
+    page.locator("#btnSwap").click()
+    results.check("言語バーと入れ替え", page.locator("#dstName").inner_text() == "日本語")
+    page.locator('[data-lang="en"]').click()
+    page.locator("#btnStart").click()
+
+    if browser_name == "Firefox":
+        page.evaluate("window.__alt.injectForTest('Hullo.','en',[{text:'Hullo.',confidence:0.55}])")
+        page.evaluate("window.__alt.injectForTest('Second.','en')")
+
+    page.locator("#rows").get_by_text("修正後のこんにちは。").first.wait_for(timeout=18000)
+    segments = page.evaluate("window.__alt.state.segments.map(s => ({raw:s.raw,text:s.text,translation:s.translation}))")
+    results.check("認識結果を正しい側へ表示", "Corrected hello." in page.locator("#rows").inner_text())
+    results.check("翻訳列を埋める", "修正後のこんにちは。" in page.locator("#rows").inner_text())
+    results.check("補正文が元文を置き換える", any(s["raw"] != s["text"] for s in segments))
+    results.check("低信頼語をマークする", page.locator("mark.low").count() >= 1)
+
+    if browser_name == "Chromium":
+        page.wait_for_function("window.__alt.state.metrics.reconnects >= 2", timeout=12000)
+        results.check("切断後に再接続する", stats["connections"] >= 2, str(stats))
+        results.check("未確定音声を再送する", stats["audio_messages"] >= 2, str(stats))
+        texts = page.evaluate("window.__alt.state.segments.map(s => s.raw)")
+        results.check("再接続後に区間を重複しない", len(texts) == len(set(texts)), str(texts))
+
+    # 429はテスト注入で翻訳キューを通す。
+    page.evaluate("window.__alt.injectForTest('quota-trigger','en')")
+    page.locator("#rows").get_by_text("翻訳できませんでした").wait_for(timeout=18000)
+    results.check("OpenAI 429で区間を失敗表示", "翻訳できませんでした" in page.locator("#rows").inner_text())
+    results.check("OpenAI 429の説明バナー", "利用上限" in page.locator("#banner").inner_text())
+
+    page.keyboard.press("Space")
+    page.locator("#status").get_by_text("停止しました").wait_for(timeout=15000)
+    results.check("スペースキーで停止", page.locator("#btnStart").get_attribute("aria-pressed") == "false")
+    if browser_name == "Chromium":
+        results.check("停止時に最後の語をflush", "Last words" in page.locator("#rows").inner_text())
+
+
+def history_and_exports(page: Page, results: Results) -> None:
+    page.locator("#btnHistory").click()
+    page.locator("#historyList li").first.wait_for()
+    results.check("履歴を保存", page.locator("#historyList li").count() == 1)
+    page.locator("#historyList li button").first.click()
+    page.locator("#viewerBody .row").first.wait_for()
+    results.check("履歴ビューに対応表", page.locator("#viewerBody .row").count() >= 1)
+    with page.expect_download() as txt_download:
+        page.locator('[data-export="txt"]').click()
+    txt_path = txt_download.value.path()
+    results.check("TXTを書き出す", "日本語:" in Path(txt_path).read_text(encoding="utf-8"))
+    with page.expect_download() as csv_download:
+        page.locator('[data-export="csv"]').click()
+    csv_path = csv_download.value.path()
+    header = Path(csv_path).read_text(encoding="utf-8-sig").splitlines()[0]
+    results.check("CSVを書き出す", header.startswith("segment_id,timestamp,offset_sec"), header)
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.locator("[data-delete-view]").click()
+    page.locator("#historyEmpty").wait_for()
+    results.check("履歴を個別削除", page.locator("#historyEmpty").is_visible())
+
+
+def run_browser(browser_type: BrowserType, name: str, mobile: bool, full: bool) -> Results:
+    results = Results(name)
+    errors: list[str] = []
+    console: list[str] = []
+    stats = {"connections": 0, "audio_connections": 0, "audio_messages": 0}
+    args = []
+    launch = {"headless": True, "args": args}
+    if name == "Chromium":
+        args.extend(
+            [
+                "--use-fake-ui-for-media-stream",
+                "--use-fake-device-for-media-stream",
+                f"--use-file-for-fake-audio-capture={WAV}",
+            ]
+        )
+    if name == "Firefox":
+        launch["firefox_user_prefs"] = {
+            "media.navigator.streams.fake": True,
+            "media.navigator.permission.disabled": True,
+        }
+    browser = browser_type.launch(**launch)
+    options = {"accept_downloads": True}
+    if mobile:
+        options.update({"viewport": {"width": 390, "height": 844}, "device_scale_factor": 3, "is_mobile": True, "has_touch": True})
+    else:
+        options["viewport"] = {"width": 1366, "height": 820}
+    context = browser.new_context(**options)
+    if name == "Chromium":
+        context.grant_permissions(["microphone"], origin=BASE)
+    page = context.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda message: console.append(message.text))
+    install_rejected_deepgram_mock(page)
+    page.route("https://api.openai.com/**", openai_route)
+    page.route_web_socket("wss://api.deepgram.com/**", deepgram_handler_factory(stats))
+    page.goto(BASE)
+    page.locator("#status").get_by_text("待機中").wait_for()
+
+    check_layout(page, results, mobile)
+    check_missing_key_banners(page, results)
+    if mobile:
+        page.locator("#btnSettings").click()
+        results.check("iPhoneで設定ダイアログを表示", page.locator("#dlgSettings").is_visible())
+        results.check("iPhoneでキー入力欄を表示", page.locator("#optOpenAI").is_visible())
+        page.locator('#dlgSettings button[value="close"]').click()
+    else:
+        save_keys(page, results)
+    if full:
+        full_session(page, results, name, stats)
+        history_and_exports(page, results)
+
+    body = page.locator("body").inner_text()
+    logs = "\n".join(console)
+    results.check("キー全文を画面へ出さない", OPENAI_KEY not in body and DEEPGRAM_KEY not in body)
+    results.check("キー全文をconsoleへ出さない", OPENAI_KEY not in logs and DEEPGRAM_KEY not in logs)
+    results.check("JavaScriptエラーなし", not errors, "; ".join(errors))
+    context.close()
+    browser.close()
+    return results
+
+
+def main() -> int:
+    ensure_wav()
+    server = subprocess.Popen(
+        [sys.executable, "-m", "http.server", str(PORT), "-d", str(ROOT / "dist")],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(1)
+    all_results: list[Results] = []
+    try:
+        with sync_playwright() as playwright:
+            only_webkit = "--webkit-only" in sys.argv
+            if not only_webkit:
+                all_results.append(run_browser(playwright.chromium, "Chromium", mobile=False, full=True))
+                all_results.append(run_browser(playwright.firefox, "Firefox", mobile=False, full=True))
+            all_results.append(run_browser(playwright.webkit, "WebKit iPhone 13", mobile=True, full=False))
+            print("SKIP WebKit iPhone 13: ヘッドレスWebKitのマイク注入は不安定なためUI・設定のみ")
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+    passed = sum(result.passed for result in all_results)
+    failed = sum(result.failed for result in all_results)
+    print(f"TOTAL PASS={passed} FAIL={failed}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
